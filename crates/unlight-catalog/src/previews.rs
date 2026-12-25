@@ -4,6 +4,10 @@
 //!
 //! Decoding a full-size embedded JPEG takes around 100 ms, so the fast path depends on the
 //! file already being here: generate neighbours of the current photo ahead of time.
+//!
+//! Besides the embedded previews there are renders of edited variants, which the app makes
+//! and hands in. They are keyed by fingerprint and a recipe key, so each look of a photo has
+//! its own file, and when a newer look of a photo arrives the older ones are the first to go.
 
 use crate::{
     Error, Fingerprint, Result,
@@ -70,6 +74,14 @@ pub struct PreviewSource<'a> {
 struct Key {
     fingerprint: Fingerprint,
     size: PreviewSize,
+    /// What the picture was rendered from, or 0 for the embedded preview.
+    recipe: u64,
+}
+
+impl Key {
+    fn embedded(fingerprint: Fingerprint, size: PreviewSize) -> Self {
+        Self { fingerprint, size, recipe: 0 }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -79,18 +91,55 @@ struct Entry {
 }
 
 /// In-memory LRU bookkeeping. File times carry the order across restarts.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Index {
     entries: HashMap<Key, Entry>,
     by_recency: BTreeMap<u64, Key>,
+    /// The renders of each photo, to find the ones a new look makes stale.
+    renders: HashMap<Fingerprint, Vec<Key>>,
     clock: u64,
+    /// Counts up from below every real tick, so a demoted entry sorts before all others.
+    demotions: u64,
     total_bytes: u64,
 }
+
+impl Default for Index {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            by_recency: BTreeMap::new(),
+            renders: HashMap::new(),
+            clock: DEMOTION_RANGE,
+            demotions: 0,
+            total_bytes: 0,
+        }
+    }
+}
+
+/// Room below the clock for demoted entries.
+const DEMOTION_RANGE: u64 = 1 << 40;
 
 impl Index {
     fn tick(&mut self) -> u64 {
         self.clock += 1;
         self.clock
+    }
+
+    /// Makes `key` the next to go.
+    fn demote(&mut self, key: Key) {
+        self.demotions += 1;
+        let tick = self.demotions;
+        if let Some(entry) = self.entries.get_mut(&key) {
+            self.by_recency.remove(&entry.last_used);
+            entry.last_used = tick;
+            self.by_recency.insert(tick, key);
+        }
+    }
+
+    /// The other renders of a photo at the same size, which a new one has made stale.
+    fn stale_renders(&self, key: Key) -> Vec<Key> {
+        let others = self.renders.get(&key.fingerprint).into_iter().flatten();
+        others.filter(|other| other.size == key.size && other.recipe != key.recipe).copied().collect()
     }
 
     fn touch(&mut self, key: Key) {
@@ -108,12 +157,21 @@ impl Index {
         self.entries.insert(key, Entry { bytes, last_used });
         self.by_recency.insert(last_used, key);
         self.total_bytes += bytes;
+        if key.recipe != 0 {
+            self.renders.entry(key.fingerprint).or_default().push(key);
+        }
     }
 
     fn remove(&mut self, key: Key) {
         if let Some(entry) = self.entries.remove(&key) {
             self.by_recency.remove(&entry.last_used);
             self.total_bytes -= entry.bytes;
+            if let Some(keys) = self.renders.get_mut(&key.fingerprint) {
+                keys.retain(|other| *other != key);
+                if keys.is_empty() {
+                    self.renders.remove(&key.fingerprint);
+                }
+            }
         }
     }
 
@@ -171,7 +229,7 @@ impl PreviewCache {
     /// Returns the preview, rendering and storing it first if needed. Safe to call from many
     /// threads, also for the same photo.
     pub fn get(&self, source: &PreviewSource, size: PreviewSize) -> Result<RgbaImage> {
-        let key = Key { fingerprint: source.fingerprint, size };
+        let key = Key::embedded(source.fingerprint, size);
         if let Some(image) = self.read_entry(key) {
             return Ok(image);
         }
@@ -187,7 +245,31 @@ impl PreviewCache {
 
     /// Returns the preview only if it's already on disk, for callers that must not wait.
     pub fn get_cached(&self, fingerprint: Fingerprint, size: PreviewSize) -> Option<RgbaImage> {
-        self.read_entry(Key { fingerprint, size })
+        self.read_entry(Key::embedded(fingerprint, size))
+    }
+
+    /// A render of an edited variant, if one is on disk. `recipe` is [`crate::render_hash`].
+    pub fn get_render(&self, fingerprint: Fingerprint, recipe: u64, size: PreviewSize) -> Option<RgbaImage> {
+        self.read_entry(Key { fingerprint, size, recipe })
+    }
+
+    /// Keeps a render of an edited variant. Renders of older looks of the same photo become
+    /// the first candidates for eviction.
+    pub fn put_render(
+        &self,
+        fingerprint: Fingerprint,
+        recipe: u64,
+        size: PreviewSize,
+        image: &RgbaImage,
+    ) -> Result<()> {
+        let key = Key { fingerprint, size, recipe };
+        self.store(key, image)?;
+        let stale = lock(&self.index).stale_renders(key);
+        let mut index = lock(&self.index);
+        stale.into_iter().for_each(|old| index.demote(old));
+        drop(index);
+        self.evict(Some(key));
+        Ok(())
     }
 
     /// Bytes of previews currently held.
@@ -267,7 +349,11 @@ fn render(source: &PreviewSource, size: PreviewSize) -> Result<RgbaImage> {
 
 fn entry_path(root: &Path, key: Key) -> PathBuf {
     let name = key.fingerprint.to_hex();
-    root.join(key.size.directory()).join(&name[..2]).join(format!("{name}.jpg"))
+    let file = match key.recipe {
+        0 => format!("{name}.jpg"),
+        recipe => format!("{name}-{recipe:016x}.jpg"),
+    };
+    root.join(key.size.directory()).join(&name[..2]).join(file)
 }
 
 /// Reading and touching together keeps a hit to a single open.
@@ -277,6 +363,17 @@ fn read_and_touch(path: &Path) -> Option<Vec<u8>> {
     file.read_to_end(&mut bytes).ok()?;
     let _ = File::set_modified(&file, SystemTime::now());
     Some(bytes)
+}
+
+/// A file name is a fingerprint, then for a render a dash and the recipe key.
+fn parse_name(stem: &str) -> Option<(Fingerprint, u64)> {
+    match stem.split_once('-') {
+        None => Some((parse_fingerprint(stem)?, 0)),
+        Some((fingerprint, recipe)) => {
+            let recipe = u64::from_str_radix(recipe, 16).ok().filter(|recipe| *recipe != 0)?;
+            Some((parse_fingerprint(fingerprint)?, recipe))
+        }
+    }
 }
 
 fn parse_fingerprint(stem: &str) -> Option<Fingerprint> {
@@ -299,13 +396,13 @@ fn load_index(root: &Path) -> Index {
             for file in fs::read_dir(shard.path()).into_iter().flatten().flatten() {
                 let path = file.path();
                 let stem = path.file_stem().and_then(|stem| stem.to_str()).unwrap_or_default();
-                let Some(fingerprint) = parse_fingerprint(stem) else {
+                let Some((fingerprint, recipe)) = parse_name(stem) else {
                     let _ = fs::remove_file(&path);
                     continue;
                 };
                 if let Ok(metadata) = file.metadata() {
                     let used = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-                    found.push((used, Key { fingerprint, size }, metadata.len()));
+                    found.push((used, Key { fingerprint, size, recipe }, metadata.len()));
                 }
             }
         }
@@ -353,8 +450,27 @@ mod tests {
     }
 
     #[test]
+    fn a_render_is_named_by_its_photo_and_its_recipe() {
+        let fingerprint = Fingerprint([0xab; 16]);
+        let stem = format!("{}-{:016x}", fingerprint.to_hex(), 0x1234_u64);
+        assert_eq!(parse_name(&stem), Some((fingerprint, 0x1234)));
+        assert_eq!(parse_name(&fingerprint.to_hex()), Some((fingerprint, 0)));
+        assert_eq!(parse_name(&format!("{}-zz", fingerprint.to_hex())), None);
+    }
+
+    #[test]
+    fn a_demoted_entry_goes_before_older_ones() {
+        let key = |n| Key::embedded(Fingerprint([n; 16]), PreviewSize::Grid);
+        let mut index = Index::default();
+        index.insert(key(1), 10);
+        index.insert(key(2), 10);
+        index.demote(key(2));
+        assert_eq!(index.oldest(), Some(key(2)));
+    }
+
+    #[test]
     fn the_index_tracks_recency_and_size() {
-        let key = |n| Key { fingerprint: Fingerprint([n; 16]), size: PreviewSize::Grid };
+        let key = |n| Key::embedded(Fingerprint([n; 16]), PreviewSize::Grid);
         let mut index = Index::default();
         index.insert(key(1), 10);
         index.insert(key(2), 20);

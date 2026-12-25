@@ -653,3 +653,52 @@ fn outgrowing_the_coverage_stack_keeps_every_mask() {
     let mut fresh = open(&raw);
     assert_eq!(shown, view(&mut fresh, &grown, [96, 96]));
 }
+
+fn with_amount(amount: f32, adjustments: LocalAdjustments) -> Recipe {
+    let mut mask = mask(vec![add(left_half())], adjustments);
+    mask.amount = amount;
+    masked(vec![mask])
+}
+
+#[test]
+fn an_amount_of_nothing_is_the_same_as_the_mask_switched_off() {
+    let raw = busy_raw();
+    let zero = render(&raw, &with_amount(0.0, exposure(1.0)));
+    let mut off = with_amount(1.0, exposure(1.0));
+    off.masks[0].enabled = false;
+    let off = render(&raw, &off);
+    assert_eq!(zero.pixels, off.pixels);
+}
+
+#[test]
+fn an_amount_of_one_hundred_percent_is_the_mask_as_set() {
+    let raw = busy_raw();
+    let recipe = with_amount(1.0, exposure(1.0));
+    assert_eq!(recipe.masks[0].amount, Mask::default().amount);
+    let same = render(&raw, &masked(vec![mask(vec![add(left_half())], exposure(1.0))]));
+    assert_eq!(render(&raw, &recipe).pixels, same.pixels);
+}
+
+#[test]
+fn amounts_scale_the_adjustments_up_and_down() {
+    let raw = busy_raw();
+    let double = render(&raw, &with_amount(2.0, exposure(0.5)));
+    let stronger = render(&raw, &with_amount(1.0, exposure(1.0)));
+    assert!(mean_change(&double, &stronger, 8..120) < 0.002);
+    let plain = render(&raw, &Recipe::default());
+    let full = mean_change(&plain, &stronger, 8..120);
+    let half = mean_change(&plain, &render(&raw, &with_amount(0.5, exposure(1.0))), 8..120);
+    assert!(half > full * 0.3 && half < full * 0.8, "{half} against {full}");
+}
+
+#[test]
+fn a_mask_with_an_amount_previews_like_it_exports() {
+    let raw = mosaic(bayer(), 1280, 800, busy);
+    let mut recipe = every_kind_of_mask();
+    for mask in &mut recipe.masks {
+        mask.amount = 0.6;
+    }
+    let plain = preview_difference(&raw, &Recipe::default(), 640).unwrap();
+    let masked = preview_difference(&raw, &recipe, 640).unwrap();
+    assert!(masked.mean < plain.mean + 0.3, "{masked:?} against {plain:?}");
+}

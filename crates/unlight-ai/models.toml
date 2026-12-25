@@ -37,8 +37,24 @@ std = [0.229, 0.224, 0.225]
 output = "probability"
 
 [[model]]
+name = "nafnet-sidd-fast"
+title = "NAFNet (SIDD), fast"
+task = "denoise"
+url = "https://huggingface.co/mlboydaisuke/NAFNet-SIDD-width32-OpenVINO/resolve/ccea65867e9e54460335054c81eea25524edac4d/nafnet_sidd_width32_fp16.onnx"
+size = 123972868
+sha256 = "a9ca266868fad47ce1d19ae2677809e8e69a3c131afbe54ba24c431fe0dc069a"
+licence = "MIT"
+licence_url = "https://github.com/megvii-research/NAFNet/blob/main/LICENSE"
+
+[model.network]
+kind = "restoration"
+tile = 256
+overlap = 16
+lanes = 2
+
+[[model]]
 name = "nafnet-sidd"
-title = "NAFNet (SIDD)"
+title = "NAFNet (SIDD), best"
 task = "denoise"
 url = "https://huggingface.co/deepghs/image_restoration/resolve/77885239ff28876d6b37dd080ab86aa1de2c49cc/NAFNet-SIDD-width64.onnx"
 size = 467748365

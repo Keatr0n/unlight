@@ -26,7 +26,7 @@ impl Catalog {
         configure(&writer)?;
         writer.pragma_update_and_check(None, "journal_mode", "WAL", |_| Ok(()))?;
         writer.pragma_update(None, "synchronous", "NORMAL")?;
-        migrations::migrate(&mut writer)?;
+        migrations::migrate(&mut writer, Some(path))?;
         Ok(Self {
             path: path.to_owned(),
             writer: Mutex::new(writer),

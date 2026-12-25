@@ -2,9 +2,9 @@
 
 use crate::{Frame, Image, Result, preview::preview_jpeg};
 use std::path::{Path, PathBuf};
-use unlight_color::Vec3;
+use unlight_color::{CameraProfile, Vec3};
 use unlight_raw::{
-    ColorData, EmbeddedLens, MergeInfo, MergeKind, Metadata, Opcodes,
+    ColorData, EmbeddedLens, MergeInfo, MergeKind, Metadata, Opcodes, RawImage,
     merged::{EXTENSION, MergedPhoto},
 };
 
@@ -47,6 +47,17 @@ pub(crate) fn merged_source_opcodes(reference: &Frame) -> Opcodes {
     Opcodes { list1: Vec::new(), list2: Vec::new(), list3: reference.opcodes.list3.clone() }
 }
 
+/// The first of `stem-label.ulr`, `stem-label-2.ulr` and so on that isn't taken.
+fn free_name(directory: &Path, stem: &str, label: &str) -> PathBuf {
+    (1u32..)
+        .map(|number| match number {
+            1 => directory.join(format!("{stem}-{label}.{EXTENSION}")),
+            _ => directory.join(format!("{stem}-{label}-{number}.{EXTENSION}")),
+        })
+        .find(|path| !path.exists())
+        .unwrap_or_default()
+}
+
 /// A free name for a merge of `sources`: `IMG_0001-HDR.ulr`, then `IMG_0001-HDR-2.ulr` and so on.
 pub fn merged_path(sources: &[PathBuf], kind: MergeKind) -> Option<PathBuf> {
     let first = sources.first()?;
@@ -55,15 +66,47 @@ pub fn merged_path(sources: &[PathBuf], kind: MergeKind) -> Option<PathBuf> {
     let label = match kind {
         MergeKind::Hdr => "HDR",
         MergeKind::Panorama => "Pano",
+        MergeKind::Denoised => "Denoised",
     };
-    (1u32..).find_map(|number| {
-        let name = match number {
-            1 => format!("{stem}-{label}.{EXTENSION}"),
-            _ => format!("{stem}-{label}-{number}.{EXTENSION}"),
-        };
-        let path = directory.join(name);
-        (!path.exists()).then_some(path)
-    })
+    Some(free_name(directory, &stem, label))
+}
+
+/// A free name beside `source` for its denoised copy: `IMG_0001-Denoised.ulr`.
+pub fn denoised_path(source: &Path) -> Option<PathBuf> {
+    merged_path(&[source.to_owned()], MergeKind::Denoised)
+}
+
+/// A denoised photo, stored like a merge of one frame. Whatever the source's pixels already
+/// had done to them stays done, and whatever the engine still does at render time (lens
+/// corrections, the post-demosaic opcodes, colour, orientation) is left to the engine, so the
+/// file renders as the source does apart from its noise.
+pub fn denoised(source: &RawImage, image: Image, path: &Path) -> Merged {
+    let lens_applied = source
+        .metadata
+        .merge
+        .as_ref()
+        .is_some_and(|info| info.lens_applied);
+    let info = MergeInfo {
+        kind: MergeKind::Denoised,
+        sources: vec![path.to_owned()],
+        lens_applied,
+    };
+    Merged {
+        metadata: Metadata {
+            merge: Some(info),
+            path: PathBuf::new(),
+            ..source.metadata.clone()
+        },
+        color: source.color.clone(),
+        opcodes: Opcodes {
+            list1: Vec::new(),
+            list2: Vec::new(),
+            list3: source.opcodes.list3.clone(),
+        },
+        embedded_lens: source.embedded_lens.clone(),
+        neutral: CameraProfile::new(&source.color).as_shot_neutral(),
+        image,
+    }
 }
 
 /// Writes a merge with a small rendered preview, for the Library to show.

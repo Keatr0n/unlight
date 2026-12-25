@@ -14,10 +14,21 @@ engineering record, not legal advice.
 |---|---|---|---|---|
 | Select Subject | U²-Net (`u2net`) | 176 MB | Apache-2.0, the repo's `LICENSE` | DUTS-TR. Its page says rights are reserved by its authors and states no non-commercial limit |
 | Select Sky | U²-Net sky (`skyseg`) | 176 MB | MIT, the repo's `LICENSE` | **Undisclosed** |
-| AI Denoise | NAFNet-SIDD width 64 (`nafnet-sidd`) | 468 MB | MIT, the repo's `LICENSE` | SIDD, which its site puts under MIT |
+| AI Denoise, Fast | NAFNet-SIDD width 32 (`nafnet-sidd-fast`) | 124 MB | MIT, the repo's `LICENSE` | SIDD, which its site puts under MIT |
+| AI Denoise, Best | NAFNet-SIDD width 64 (`nafnet-sidd`) | 468 MB | MIT, the repo's `LICENSE` | SIDD, which its site puts under MIT |
 
 Open questions on these, none of them blocking:
 
+- **`nafnet-sidd-fast` is a conversion of a conversion.** Upstream NAFNet publishes SIDD width 32 only as a
+  `.pth` pickle. The ONNX file is `nafnet_sidd_width32_fp16.onnx` from
+  `mlboydaisuke/NAFNet-SIDD-width32-OpenVINO` at commit `ccea65867e9e54460335054c81eea25524edac4d`
+  (MIT in its model card), made with tf2onnx from `litert-community/NAFNet-SIDD-width32-LiteRT` at
+  `59984b5234b24ccf2f324ce0ac49cd640b9d5b2c` (MIT), which says it was converted from the upstream
+  weights and matches PyTorch (correlation 0.999999). The weights are stored as half floats and the
+  graph has a fixed 256×256 input, so tiles are 256 and overlap 16. The size and SHA-256 in
+  `models.toml` are the ones of the file as downloaded on 2026-12-25 and agree with the
+  repository's own table. Nobody upstream vouches for it either. The other model in the same
+  repository family, deepghs' `image_restoration`, has only width 64 exports.
 - **`u2net` and `nafnet-sidd` are third-party ONNX conversions.** Upstream publishes only `.pth`
   files, which are pickles and unacceptable here. The conversions come from rembg's release and
   deepghs' repository. Their hashes are pinned, but nobody upstream vouches for them.

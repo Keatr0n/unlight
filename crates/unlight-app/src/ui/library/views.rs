@@ -14,7 +14,7 @@ use crate::{
 use eframe::egui::{
     self, Align2, Rect, Role, Sense, StrokeKind, Ui, UiBuilder, WidgetInfo, pos2, vec2,
 };
-use unlight_catalog::LibraryRow;
+use unlight_catalog::{LibraryRow, PreviewSize};
 
 const MARGIN: f32 = 16.0;
 const GAP: f32 = 8.0;
@@ -22,11 +22,11 @@ const CAPTION: f32 = 24.0;
 
 /// Draws a photo in `area` and returns where it ended up.
 fn paint_photo(ui: &Ui, area: Rect, row: &LibraryRow, app: &App) -> Rect {
-    let Some(texture) = app.darkroom.preview(&row.path) else {
+    let Some(picture) = app.darkroom.picture(row, PreviewSize::Loupe) else {
         ui.painter().rect_filled(area, 2.0, theme::PANEL);
         return area;
     };
-    paint_preview(ui, area, texture, row.turned)
+    paint_preview(ui, area, picture.texture, picture.turned)
 }
 
 fn caption(ui: &Ui, area: Rect, row: &LibraryRow, role: Option<&str>) {
@@ -63,7 +63,7 @@ pub fn loupe(ui: &mut Ui, app: &mut App) {
     app.darkroom.want_preview(&row);
     let picture = Rect::from_min_max(area.min, pos2(area.right(), area.bottom() - CAPTION));
     let rect = paint_photo(ui, picture, &row, app);
-    paint_badges(ui, rect, &row);
+    paint_badges(ui, rect, &row, &app.darkroom);
     let line = Rect::from_min_max(pos2(area.left(), area.bottom() - CAPTION), area.max);
     caption(ui, line, &row, None);
 }
@@ -93,7 +93,7 @@ pub fn compare(ui: &mut Ui, app: &mut App) {
         let pane = Rect::from_min_size(pos2(left, area.top()), vec2(width, area.height()));
         let picture = Rect::from_min_max(pane.min, pos2(pane.right(), pane.bottom() - CAPTION));
         let rect = paint_photo(ui, picture, row, app);
-        paint_badges(ui, rect, row);
+        paint_badges(ui, rect, row, &app.darkroom);
         let line = Rect::from_min_max(pos2(pane.left(), pane.bottom() - CAPTION), pane.max);
         caption(
             ui,
@@ -144,7 +144,9 @@ pub fn survey(ui: &mut Ui, app: &mut App) {
         ui.painter().rect_filled(rect, 3.0, theme::PANEL);
         let picture = Rect::from_min_max(rect.min + vec2(4.0, 4.0), rect.max - vec2(4.0, CAPTION));
         let shown = paint_photo(ui, picture, row, app);
-        paint_badges(ui, shown, row);
+        // The remove button owns the cell's top right corner.
+        let clear_of_close = Rect::from_min_max(shown.min, pos2(shown.right().min(rect.right() - 36.0), shown.bottom()));
+        paint_badges(ui, clear_of_close, row, &app.darkroom);
         let line = Rect::from_min_max(pos2(rect.left() + 6.0, rect.bottom() - CAPTION), rect.max);
         caption(ui, line, row, None);
         if focused == Some(row.variant) {

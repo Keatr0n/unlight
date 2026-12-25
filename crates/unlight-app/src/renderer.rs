@@ -1,14 +1,30 @@
 //! Drives `Session::render`. The rendered texture is what egui displays, with no copy. Each
 //! render is keyed on everything that affects it, so an unchanged frame never touches the GPU.
 
-use crate::darkroom::LivePhoto;
+use crate::{
+    darkroom::LivePhoto,
+    reveal::{Reveal, RevealKind},
+    reveal_pass::RevealPass,
+};
 use eframe::{egui, egui_wgpu::RenderState};
-use unlight_engine::{EngineError, Proof, ViewRequest, ViewTarget};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use unlight_engine::{EngineError, GpuContext, PendingHistogram, Proof, ViewRequest, ViewTarget};
 use unlight_recipe::Recipe;
+
+/// Stamps every render, so a view built from renders knows when one of them has changed.
+static RENDER_STAMP: AtomicU64 = AtomicU64::new(1);
 
 const HISTOGRAM_EDGE: f32 = 640.0;
 /// The histogram can trail a slider a little; the photo itself can't.
 const HISTOGRAM_INTERVAL: f64 = 0.066;
+/// How soon to look again at a count the GPU hasn't finished.
+const HISTOGRAM_POLL: f64 = 0.008;
 /// Full-resolution tiles to demosaic per frame while zoomed in. One tile takes tens of
 /// milliseconds, so any more would make the UI visibly lurch.
 const TILES_PER_FRAME: usize = 1;
@@ -33,11 +49,16 @@ struct RenderKey {
     request: PaneRequest,
 }
 
+/// What a histogram was counted for: the photo, its recipe and the proof shown.
+type HistogramKey = (u64, Recipe, Option<Proof>);
+
 struct Pane {
     target: ViewTarget,
     texture: egui::TextureId,
     rendered: Option<RenderKey>,
     complete: bool,
+    /// Changes whenever the texture's contents do.
+    stamp: u64,
 }
 
 impl Pane {
@@ -67,18 +88,23 @@ impl Pane {
             texture,
             rendered: None,
             complete: false,
+            stamp: RENDER_STAMP.fetch_add(1, Ordering::Relaxed),
         });
     }
 
     /// Renders unless nothing changed. Returns whether it touched the GPU.
     fn render(&mut self, live: &mut LivePhoto, request: &PaneRequest) -> Result<bool, EngineError> {
+        let unchanged = self
+            .rendered
+            .as_ref()
+            .is_some_and(|key| key.serial == live.serial && key.request == *request);
+        if self.complete && unchanged {
+            return Ok(false);
+        }
         let key = RenderKey {
             serial: live.serial,
             request: request.clone(),
         };
-        if self.complete && self.rendered.as_ref() == Some(&key) {
-            return Ok(false);
-        }
         let view = ViewRequest {
             region: request.region,
             show_clipping: request.clipping,
@@ -89,6 +115,7 @@ impl Pane {
             live.session
                 .render_progressive(&request.recipe, &view, &self.target, TILES_PER_FRAME)?;
         self.rendered = Some(key);
+        self.stamp = RENDER_STAMP.fetch_add(1, Ordering::Relaxed);
         Ok(true)
     }
 }
@@ -123,13 +150,32 @@ impl Histogram {
     }
 }
 
+/// The renders behind a reveal, and the view made from them.
+struct RevealPanes {
+    first: Option<Pane>,
+    second: Option<Pane>,
+    output: Option<Pane>,
+    pass: RevealPass,
+    /// The device the pass was built for. A different one means a new window after a loss.
+    context: Arc<GpuContext>,
+    kind: Option<RevealKind>,
+    combined: Option<(RevealKind, [u64; 2], [u32; 2])>,
+}
+
 #[derive(Default)]
 pub struct ViewRenderer {
+    /// Set while a reveal stands in for the photo, so the photo itself isn't rendered unseen.
+    pub holding_reveal: bool,
+    /// How long the last reveal took to render and combine, for measuring.
+    pub reveal_time: Duration,
+    reveal: Option<RevealPanes>,
     after: Option<Pane>,
     before: Option<Pane>,
     histogram_target: Option<ViewTarget>,
-    histogram_key: Option<(u64, Recipe, Option<Proof>)>,
+    histogram_key: Option<HistogramKey>,
     histogram: Option<Histogram>,
+    /// The count the GPU is still working on, and the key it was started for.
+    histogram_pending: Option<(PendingHistogram, HistogramKey)>,
     histogram_time: f64,
     renders: u64,
 }
@@ -139,7 +185,7 @@ pub struct ViewRenderer {
 pub struct RenderOutcome {
     /// A zoomed view is still sharpening, so the next frame has work to do.
     pub refining: bool,
-    /// Seconds until the histogram should catch up.
+    /// Seconds until the histogram should catch up, or be looked at again.
     pub histogram_due_in: Option<f64>,
 }
 
@@ -153,9 +199,12 @@ impl ViewRenderer {
         before: Option<&PaneRequest>,
         now: f64,
     ) -> Result<RenderOutcome, EngineError> {
+        live.session.begin_frame()?;
         Pane::ensure(&mut self.after, state, live, after.size);
         let mut refining = false;
-        if let Some(pane) = &mut self.after {
+        if let Some(pane) = &mut self.after
+            && !self.holding_reveal
+        {
             self.renders += u64::from(pane.render(live, after)?);
             refining |= !pane.complete;
         }
@@ -184,9 +233,24 @@ impl ViewRenderer {
         now: f64,
     ) -> Result<Option<f64>, EngineError> {
         let recipe = &request.recipe;
+        if let Some((pending, _)) = &self.histogram_pending {
+            return Ok(match pending.poll(&live.session.engine.ctx)? {
+                Some(bins) => {
+                    let (_, key) = self.histogram_pending.take().ok_or(EngineError::Gpu("histogram lost".into()))?;
+                    self.histogram = Some(Histogram::new(bins));
+                    self.histogram_key = Some(key);
+                    // The panel that draws it may already have been drawn this frame.
+                    Some(0.0)
+                }
+                None => Some(HISTOGRAM_POLL),
+            });
+        }
         let proof = request.proof.clone().map(|proof| Proof { gamut_warning: false, ..proof });
-        let key = (live.serial, recipe.clone(), proof.clone());
-        if self.histogram_key.as_ref() == Some(&key) {
+        let unchanged = self
+            .histogram_key
+            .as_ref()
+            .is_some_and(|(serial, last, last_proof)| *serial == live.serial && last == recipe && *last_proof == proof);
+        if unchanged {
             return Ok(None);
         }
         let wait = self.histogram_time + HISTOGRAM_INTERVAL - now;
@@ -201,15 +265,100 @@ impl ViewRenderer {
             _ => live.session.view_target(size[0], size[1]),
         };
         let view = ViewRequest {
-            proof,
+            proof: proof.clone(),
             ..ViewRequest::default()
         };
-        live.session.render(recipe, &view, &target, None)?;
-        self.histogram = Some(Histogram::new(live.session.histogram(&target)?));
+        live.session.render_queued(recipe, &view, &target)?;
+        let pending = live.session.histogram_queued(&target)?;
         self.histogram_target = Some(target);
-        self.histogram_key = Some(key);
+        self.histogram_pending = Some((pending, (live.serial, recipe.clone(), proof)));
         self.histogram_time = now;
-        Ok(None)
+        Ok(Some(HISTOGRAM_POLL))
+    }
+
+    /// Makes the view a reveal shows in place of the photo, from the same region and size as
+    /// `request`. Returns its texture and whether it is still sharpening.
+    pub fn reveal(
+        &mut self,
+        state: &RenderState,
+        live: &mut LivePhoto,
+        request: &PaneRequest,
+        reveal: &Reveal,
+    ) -> Result<(egui::TextureId, bool), EngineError> {
+        let context = &live.session.engine.ctx;
+        if self.reveal.as_ref().is_some_and(|panes| !Arc::ptr_eq(&panes.context, context)) {
+            self.reveal = None;
+        }
+        let started = Instant::now();
+        let panes = self.reveal.get_or_insert_with(|| RevealPanes {
+            first: None,
+            second: None,
+            output: None,
+            pass: RevealPass::new(context),
+            context: context.clone(),
+            kind: None,
+            combined: None,
+        });
+        let kind = reveal.kind;
+        if panes.kind != Some(kind) {
+            for pane in [&mut panes.first, &mut panes.second].into_iter().flatten() {
+                pane.complete = false;
+            }
+            panes.kind = Some(kind);
+        }
+        let plain = |recipe: &Recipe| PaneRequest {
+            recipe: recipe.clone(),
+            clipping: false,
+            mask_overlay: None,
+            proof: None,
+            ..request.clone()
+        };
+        let (first, second) = match kind {
+            RevealKind::Area | RevealKind::Fine => (&reveal.neutral, Some(&reveal.pushed)),
+            RevealKind::Halo => (&reveal.current, Some(&reveal.neutral)),
+            _ => (&reveal.current, None),
+        };
+        Pane::ensure(&mut panes.first, state, live, request.size);
+        let mut refining = false;
+        if let Some(pane) = &mut panes.first {
+            live.session.show_sharpen_mask = kind == RevealKind::SharpenMask;
+            let rendered = pane.render(live, &plain(first));
+            live.session.show_sharpen_mask = false;
+            self.renders += u64::from(rendered?);
+            refining |= !pane.complete;
+        }
+        if let Some(recipe) = second {
+            Pane::ensure(&mut panes.second, state, live, request.size);
+            if let Some(pane) = &mut panes.second {
+                self.renders += u64::from(pane.render(live, &plain(recipe))?);
+                refining |= !pane.complete;
+            }
+        }
+        let Some(first) = &panes.first else {
+            return Err(EngineError::Gpu("no reveal render".into()));
+        };
+        if !RevealPass::combines(kind) {
+            self.reveal_time = started.elapsed();
+            return Ok((first.texture, refining));
+        }
+        Pane::ensure(&mut panes.output, state, live, request.size);
+        let (Some(first), Some(output)) = (&panes.first, &panes.output) else {
+            return Err(EngineError::Gpu("no reveal view".into()));
+        };
+        let second = second.and(panes.second.as_ref()).unwrap_or(first);
+        let key = (kind, [first.stamp, second.stamp], request.size);
+        let texture = output.texture;
+        if panes.combined != Some(key) || !output.complete {
+            panes
+                .pass
+                .run(&live.session.engine.ctx, kind, &first.target, &second.target, &output.target)?;
+            panes.combined = Some(key);
+            if let Some(output) = &mut panes.output {
+                output.complete = true;
+            }
+        }
+        self.reveal_time = started.elapsed();
+        Ok((texture, refining))
     }
 
     /// Renders everything again, for when something outside the recipe has changed the photo.
@@ -217,7 +366,13 @@ impl ViewRenderer {
         for pane in [&mut self.after, &mut self.before].into_iter().flatten() {
             pane.complete = false;
         }
+        if let Some(panes) = &mut self.reveal {
+            for pane in [&mut panes.first, &mut panes.second].into_iter().flatten() {
+                pane.complete = false;
+            }
+        }
         self.histogram_key = None;
+        self.histogram_pending = None;
     }
 
     /// How many times a view has gone to the GPU.
@@ -242,6 +397,7 @@ impl ViewRenderer {
     pub fn clear_histogram(&mut self, now: f64) {
         self.histogram = None;
         self.histogram_key = None;
+        self.histogram_pending = None;
         self.histogram_time = now;
     }
 }

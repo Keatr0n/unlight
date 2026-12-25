@@ -8,7 +8,12 @@ use crate::{
     scheduler::{SchedulerConfig, Tile, TileScheduler},
     timing::GpuProfiler,
 };
-use std::{sync::{Arc, OnceLock}, time::{Duration, Instant}};
+use rayon::prelude::*;
+use std::{
+    collections::HashMap,
+    sync::{Arc, OnceLock},
+    time::{Duration, Instant},
+};
 
 pub(crate) const COMMON: &str = include_str!("shaders/common.wgsl");
 const XTRANS_COMMON: &str = include_str!("shaders/xtrans_common.wgsl");
@@ -78,8 +83,28 @@ pub(crate) struct Pipelines {
     pub repair: RepairPipelines,
 }
 
+/// The device, and the driver-side cache every pipeline is built through when it has one.
+pub(crate) struct Compiler<'a> {
+    pub device: &'a wgpu::Device,
+    pub cache: Option<&'a wgpu::PipelineCache>,
+}
+
+impl<'a> Compiler<'a> {
+    pub(crate) fn of(ctx: &'a GpuContext) -> Self {
+        Self { device: &ctx.device, cache: ctx.pipeline_cache() }
+    }
+}
+
+impl std::ops::Deref for Compiler<'_> {
+    type Target = wgpu::Device;
+
+    fn deref(&self) -> &wgpu::Device {
+        self.device
+    }
+}
+
 pub(crate) fn compile(
-    device: &wgpu::Device,
+    device: &Compiler,
     label: &str,
     parts: &[&str],
     substitutions: &[(&str, &str)],
@@ -98,109 +123,128 @@ pub(crate) fn compile(
         module: &module,
         entry_point: Some("main"),
         compilation_options: Default::default(),
-        cache: None,
+        cache: device.cache,
     })
 }
 
+/// What one pipeline is built from, so that all of them can be built at once.
+struct Spec {
+    label: &'static str,
+    parts: Vec<&'static str>,
+    substitutions: Vec<(&'static str, &'static str)>,
+}
+
+fn spec(label: &'static str, parts: &[&'static str], substitutions: &[(&'static str, &'static str)]) -> Spec {
+    Spec { label, parts: parts.to_vec(), substitutions: substitutions.to_vec() }
+}
+
 impl Pipelines {
-    fn new(device: &wgpu::Device, precision: Precision) -> Self {
+    /// Driver compilers are the slow part of opening a photo for the first time, and they
+    /// are thread safe, so every pipeline is compiled on its own thread.
+    pub(crate) fn build(device: &Compiler, precision: Precision) -> Self {
         let rgb = [("{{RGB_FORMAT}}", precision.wgsl())];
-        let plain = |label, source| compile(device, label, &[COMMON, source], &[]);
-        let xtrans = |label, source| compile(device, label, &[COMMON, XTRANS_COMMON, source], &[]);
         let denoise_level = include_str!("shaders/denoise_level.wgsl");
-        let standalone = |label, source| compile(device, label, &[source], &[]);
-        Self {
-            linearize: plain("linearize", include_str!("shaders/linearize.wgsl")),
-            hot_pixels: plain("hot pixels", include_str!("shaders/hot_pixels.wgsl")),
-            highlight_seed: plain("highlight seed", include_str!("shaders/highlight_seed.wgsl")),
-            highlight_reduce: plain("highlight reduce", include_str!("shaders/highlight_reduce.wgsl")),
-            highlight_expand: plain("highlight expand", include_str!("shaders/highlight_expand.wgsl")),
-            highlight_fill: plain("highlight fill", include_str!("shaders/highlight_fill.wgsl")),
-            rcd_high_pass: plain("rcd high pass", include_str!("shaders/rcd_hp.wgsl")),
-            rcd_direction: plain("rcd direction", include_str!("shaders/rcd_dir.wgsl")),
-            rcd_green: plain("rcd green", include_str!("shaders/rcd_green.wgsl")),
-            rcd_diagonal: plain("rcd diagonal", include_str!("shaders/rcd_diag.wgsl")),
-            full_colour: compile(
-                device,
-                "full colour",
-                &[COMMON, include_str!("shaders/full_colour.wgsl")],
-                &rgb,
-            ),
-            rcd_final: compile(
-                device,
-                "rcd final",
-                &[COMMON, include_str!("shaders/rcd_final.wgsl")],
-                &rgb,
-            ),
-            xtrans_green: xtrans("xtrans green", include_str!("shaders/xtrans_green.wgsl")),
-            xtrans_solitary: xtrans("xtrans solitary", include_str!("shaders/xtrans_solitary.wgsl")),
-            xtrans_cross: xtrans("xtrans cross", include_str!("shaders/xtrans_cross.wgsl")),
-            xtrans_blocks: xtrans("xtrans blocks", include_str!("shaders/xtrans_blocks.wgsl")),
-            xtrans_derivative: plain(
-                "xtrans derivative",
-                include_str!("shaders/xtrans_derivative.wgsl"),
-            ),
-            xtrans_homogeneity: plain(
-                "xtrans homogeneity",
-                include_str!("shaders/xtrans_homogeneity.wgsl"),
-            ),
-            xtrans_final: compile(
-                device,
-                "xtrans final",
-                &[COMMON, include_str!("shaders/xtrans_final.wgsl")],
-                &rgb,
-            ),
-            denoise_level: compile(
-                device,
-                "denoise level",
-                &[COMMON, denoise_level],
-                &[("{{OUTPUT_FORMAT}}", "rgba16float")],
-            ),
-            denoise_full: compile(
-                device,
-                "denoise full",
-                &[COMMON, denoise_level],
-                &[("{{OUTPUT_FORMAT}}", precision.wgsl())],
-            ),
-            denoise_patch: plain("denoise patch", include_str!("shaders/denoise_patch.wgsl")),
-            denoise_nlm: compile(
-                device,
-                "denoise means",
-                &[COMMON, include_str!("shaders/denoise_nlm.wgsl")],
-                &rgb,
-            ),
-            bin: plain("bin", include_str!("shaders/bin.wgsl")),
-            downsample: plain("downsample", include_str!("shaders/downsample.wgsl")),
-            guide_seed: standalone("guide seed", include_str!("shaders/guide_seed.wgsl")),
-            guide_reduce: standalone("guide reduce", include_str!("shaders/guide_reduce.wgsl")),
-            guide_solve: standalone("guide solve", include_str!("shaders/guide_solve.wgsl")),
-            develop: compile(
-                device,
-                "develop",
-                &[COMMON, LOCAL_EDITS, include_str!("shaders/develop.wgsl")],
-                &rgb,
-            ),
-            sharpen_rows: compile(
-                device,
+        let plain = |label, source| spec(label, &[COMMON, source], &[]);
+        let xtrans = |label, source| spec(label, &[COMMON, XTRANS_COMMON, source], &[]);
+        let standalone = |label, source| spec(label, &[source], &[]);
+        let specs = vec![
+            plain("linearize", include_str!("shaders/linearize.wgsl")),
+            plain("hot pixels", include_str!("shaders/hot_pixels.wgsl")),
+            plain("highlight seed", include_str!("shaders/highlight_seed.wgsl")),
+            plain("highlight reduce", include_str!("shaders/highlight_reduce.wgsl")),
+            plain("highlight expand", include_str!("shaders/highlight_expand.wgsl")),
+            plain("highlight fill", include_str!("shaders/highlight_fill.wgsl")),
+            plain("rcd high pass", include_str!("shaders/rcd_hp.wgsl")),
+            plain("rcd direction", include_str!("shaders/rcd_dir.wgsl")),
+            plain("rcd green", include_str!("shaders/rcd_green.wgsl")),
+            plain("rcd diagonal", include_str!("shaders/rcd_diag.wgsl")),
+            spec("full colour", &[COMMON, include_str!("shaders/full_colour.wgsl")], &rgb),
+            spec("rcd final", &[COMMON, include_str!("shaders/rcd_final.wgsl")], &rgb),
+            xtrans("xtrans green", include_str!("shaders/xtrans_green.wgsl")),
+            xtrans("xtrans solitary", include_str!("shaders/xtrans_solitary.wgsl")),
+            xtrans("xtrans cross", include_str!("shaders/xtrans_cross.wgsl")),
+            xtrans("xtrans blocks", include_str!("shaders/xtrans_blocks.wgsl")),
+            plain("xtrans derivative", include_str!("shaders/xtrans_derivative.wgsl")),
+            plain("xtrans homogeneity", include_str!("shaders/xtrans_homogeneity.wgsl")),
+            spec("xtrans final", &[COMMON, include_str!("shaders/xtrans_final.wgsl")], &rgb),
+            spec("denoise level", &[COMMON, denoise_level], &[("{{OUTPUT_FORMAT}}", "rgba16float")]),
+            spec("denoise full", &[COMMON, denoise_level], &[("{{OUTPUT_FORMAT}}", precision.wgsl())]),
+            plain("denoise patch", include_str!("shaders/denoise_patch.wgsl")),
+            spec("denoise means", &[COMMON, include_str!("shaders/denoise_nlm.wgsl")], &rgb),
+            plain("bin", include_str!("shaders/bin.wgsl")),
+            plain("downsample", include_str!("shaders/downsample.wgsl")),
+            standalone("guide seed", include_str!("shaders/guide_seed.wgsl")),
+            standalone("guide reduce", include_str!("shaders/guide_reduce.wgsl")),
+            standalone("guide solve", include_str!("shaders/guide_solve.wgsl")),
+            spec("develop", &[COMMON, LOCAL_EDITS, include_str!("shaders/develop.wgsl")], &rgb),
+            spec(
                 "sharpen rows",
                 &[COMMON, FINISH_COMMON, include_str!("shaders/sharpen_rows.wgsl")],
                 &rgb,
             ),
-            finish_display: compile(
-                device,
+            spec(
                 "finish display",
                 &[COMMON, FINISH_COMMON, FINISH],
                 &[("{{OUTPUT_FORMAT}}", "rgba8unorm")],
             ),
-            finish_export: compile(
-                device,
+            spec(
                 "finish export",
                 &[COMMON, FINISH_COMMON, FINISH],
                 &[("{{OUTPUT_FORMAT}}", "rgba32float")],
             ),
-            histogram: standalone("histogram", include_str!("shaders/histogram.wgsl")),
-            masks: MaskPipelines::new(device),
-            repair: RepairPipelines::new(device, precision.wgsl()),
+            standalone("histogram", include_str!("shaders/histogram.wgsl")),
+        ];
+        let ((mut built, masks), repair) = rayon::join(
+            || {
+                rayon::join(
+                    || {
+                        specs
+                            .par_iter()
+                            .map(|spec| (spec.label, compile(device, spec.label, &spec.parts, &spec.substitutions)))
+                            .collect::<HashMap<_, _>>()
+                    },
+                    || MaskPipelines::new(device),
+                )
+            },
+            || RepairPipelines::new(device, precision.wgsl()),
+        );
+        let mut take = |label: &str| built.remove(label).expect("every pipeline has a spec");
+        Self {
+            linearize: take("linearize"),
+            hot_pixels: take("hot pixels"),
+            highlight_seed: take("highlight seed"),
+            highlight_reduce: take("highlight reduce"),
+            highlight_expand: take("highlight expand"),
+            highlight_fill: take("highlight fill"),
+            rcd_high_pass: take("rcd high pass"),
+            rcd_direction: take("rcd direction"),
+            rcd_green: take("rcd green"),
+            rcd_diagonal: take("rcd diagonal"),
+            full_colour: take("full colour"),
+            rcd_final: take("rcd final"),
+            xtrans_green: take("xtrans green"),
+            xtrans_solitary: take("xtrans solitary"),
+            xtrans_cross: take("xtrans cross"),
+            xtrans_blocks: take("xtrans blocks"),
+            xtrans_derivative: take("xtrans derivative"),
+            xtrans_homogeneity: take("xtrans homogeneity"),
+            xtrans_final: take("xtrans final"),
+            denoise_level: take("denoise level"),
+            denoise_full: take("denoise full"),
+            denoise_patch: take("denoise patch"),
+            denoise_nlm: take("denoise means"),
+            bin: take("bin"),
+            downsample: take("downsample"),
+            guide_seed: take("guide seed"),
+            guide_reduce: take("guide reduce"),
+            guide_solve: take("guide solve"),
+            develop: take("develop"),
+            sharpen_rows: take("sharpen rows"),
+            finish_display: take("finish display"),
+            finish_export: take("finish export"),
+            histogram: take("histogram"),
+            masks,
+            repair,
         }
     }
 }
@@ -209,7 +253,7 @@ impl Pipelines {
 pub struct Engine {
     pub ctx: Arc<GpuContext>,
     pub precision: Precision,
-    pub(crate) pipelines: Pipelines,
+    pub(crate) pipelines: Arc<Pipelines>,
     pub(crate) tile_buffer: wgpu::Buffer,
     pub(crate) develop_buffer: wgpu::Buffer,
     pub(crate) finish_buffer: wgpu::Buffer,
@@ -221,7 +265,7 @@ pub struct Engine {
 impl Engine {
     pub fn new(ctx: Arc<GpuContext>, precision: Precision) -> Result<Self> {
         let device = &ctx.device;
-        let pipelines = Pipelines::new(device, precision);
+        let pipelines = ctx.shared_pipelines(precision);
         let uniform = |label, size| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
@@ -266,6 +310,12 @@ impl Engine {
         })
     }
 
+    /// Whether both engines run the same compiled pipelines, which is what makes a second
+    /// engine on a device cheap.
+    pub fn shares_pipelines_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.pipelines, &other.pipelines)
+    }
+
     pub(crate) fn encoder(&self) -> wgpu::CommandEncoder {
         self.ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default())
     }
@@ -303,6 +353,12 @@ impl Engine {
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, group, &[]);
         pass.dispatch_workgroups(size[0].div_ceil(WORKGROUP_EDGE), size[1].div_ceil(WORKGROUP_EDGE), 1);
+    }
+
+    /// Submits without waiting. The queue runs submissions and `write_buffer` calls in the
+    /// order they were made, so whatever is submitted next sees this one's results.
+    pub(crate) fn submit(&self, encoder: wgpu::CommandEncoder) -> wgpu::SubmissionIndex {
+        self.ctx.queue.submit([encoder.finish()])
     }
 
     pub(crate) fn submit_and_wait(&self, encoder: wgpu::CommandEncoder) -> Result<Duration> {

@@ -4,16 +4,31 @@
 pub mod action;
 #[cfg(feature = "ai")]
 pub mod ai_tools;
+pub mod atomic_write;
 pub mod app;
 pub mod color_jobs;
 pub mod darkroom;
+#[cfg(feature = "ai")]
+pub mod denoise;
 pub mod export;
+pub mod export_checks;
+pub mod export_plan;
+pub mod export_prefs;
 pub mod loader;
 pub mod merge;
+pub mod picture_render;
+pub mod pictures;
+pub mod render_queue;
+pub mod raw_cache;
+pub mod reject;
 pub mod renderer;
+pub mod reveal;
+mod reveal_pass;
 pub mod state;
 pub mod store;
+pub mod trash;
 pub mod ui;
+pub mod wake;
 pub mod wayland_drop;
 pub mod white_balance;
 
@@ -93,6 +108,7 @@ fn restart() -> anyhow::Error {
 pub fn run(paths: &[PathBuf]) -> Result<()> {
     let store = Arc::new(Store::open(&StoreConfig::at_home()?)?);
     let mut state = AppState::default();
+    state.export_prefs = export_prefs::ExportPrefs::load(&store.export_prefs_file());
     if paths.is_empty() {
         state.restore_session(&Session::load(store.session_file()));
     } else {
@@ -100,7 +116,10 @@ pub fn run(paths: &[PathBuf]) -> Result<()> {
     }
     let handoff: &'static Handoff = Box::leak(Box::default());
     loop {
-        let context = GpuContext::new()?;
+        let context = match unlight_catalog::default_cache_dir() {
+            Ok(dir) => GpuContext::with_pipeline_cache(dir.join("pipelines.bin"))?,
+            Err(_) => GpuContext::new()?,
+        };
         let watch = context.clone();
         let options = native_options(&context);
         let shared = store.clone();

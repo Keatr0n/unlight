@@ -308,7 +308,7 @@ fn interact(
     }
     let pos = pointer?;
     let [x, y] = to_curve(pos);
-    let fine = ui.input(|input| input.modifiers.alt);
+    let fine = ui.input(|input| input.modifiers.shift);
 
     let mut drag = match ui.data(|data| data.get_temp::<PointDrag>(id)) {
         Some(drag) => drag,

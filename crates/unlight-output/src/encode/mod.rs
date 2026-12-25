@@ -1,5 +1,6 @@
 mod avif;
 mod jpeg;
+pub(crate) use jpeg::{Scan, encode_as as encode_jpeg};
 mod jxl;
 mod png;
 mod tiff;

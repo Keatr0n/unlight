@@ -79,7 +79,7 @@ pub fn show(ui: &mut Ui, grade: &mut GradeWheel, name: &str, diameter: f32) -> R
             response.mark_changed();
         }
     } else if response.is_pointer_button_down_on() {
-        let fine = ui.input(|input| input.modifiers.alt);
+        let fine = ui.input(|input| input.modifiers.shift);
         let moved = if fine {
             let base = puck_offset(grade.hue, grade.saturation);
             let drag = response.drag_delta() / radius * FINE_DRAG;

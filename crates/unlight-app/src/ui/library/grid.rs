@@ -5,9 +5,12 @@ use crate::{
     app::App,
     state::{Dialog, library::title},
     ui::{
+        dnd,
         filmstrip::{click_kind, paint_badges, paint_thumbnail},
+        photo_menu,
+        stack_badge::paint_stack_badge,
         theme,
-        top_bar::turn_items,
+        top_bar::{denoise_label, export_items, turn_items},
         widgets::controls::text_button,
     },
 };
@@ -63,6 +66,7 @@ fn empty_state(ui: &mut Ui, app: &mut App) {
 }
 
 struct Cell {
+    drag_started: bool,
     clicked: bool,
     double_clicked: bool,
     right_clicked: bool,
@@ -80,14 +84,21 @@ fn card(
         wants_collection,
         wants_copy,
         wants_merge,
+        wants_denoise,
         wants_remove,
         wants_turn,
+        menu_choice,
+        wants_export,
         ..
     } = clicks;
     let can_merge = app.state.can_merge();
+    let can_denoise = app.state.can_denoise();
     let selected = app.state.library.is_selected(row.variant);
     let id = ui.scope_id().with(("grid card", row.variant.0));
-    let response = ui.interact(rect, id, Sense::click());
+    let response = ui.interact(rect, id, Sense::click_and_drag());
+    dnd::offer_photos(&response, || {
+        if selected { app.state.library.selection() } else { vec![row.variant] }
+    });
     response.widget_info(|| WidgetInfo::selected(Role::ListItem, true, selected, title(row)));
     let fill = if selected {
         theme::PANEL_RAISED
@@ -101,8 +112,9 @@ fn card(
         rect.min + vec2(6.0, 6.0),
         pos2(rect.right() - 6.0, rect.bottom() - CAPTION),
     );
-    paint_thumbnail(ui, picture, row, &app.darkroom);
-    paint_badges(ui, picture, row);
+    let shown = paint_thumbnail(ui, picture, row, &app.darkroom);
+    paint_badges(ui, shown, row, &app.darkroom);
+    paint_stack_badge(ui, shown, row);
     let caption = pos2(rect.left() + 8.0, rect.bottom() - CAPTION * 0.5);
     let painter = ui.painter_at(rect.shrink2(vec2(6.0, 0.0)));
     painter.text(
@@ -137,13 +149,27 @@ fn card(
                 }
             });
         });
+        ui.add_enabled_ui(can_denoise, |ui| {
+            if ui
+                .button(tip(&denoise_label(&app.state), Action::Denoise))
+                .clicked()
+            {
+                *wants_denoise = true;
+                ui.close();
+            }
+        });
         *wants_turn = turn_items(ui).or(*wants_turn);
+        ui.separator();
+        *menu_choice = photo_menu::items(ui, &app.state).or(*menu_choice);
+        *wants_export = export_items(ui, &app.state.export_prefs).or(*wants_export);
+        ui.separator();
         if ui.button(tip("Remove from Catalog…", Action::DeleteSelected)).clicked() {
             *wants_remove = true;
             ui.close();
         }
     });
     Cell {
+        drag_started: response.drag_started() && !selected,
         clicked,
         double_clicked,
         right_clicked,
@@ -157,8 +183,11 @@ struct GridClicks {
     wants_collection: bool,
     wants_copy: bool,
     wants_merge: Option<MergeKind>,
+    wants_denoise: bool,
     wants_remove: bool,
     wants_turn: Option<Orientation>,
+    menu_choice: Option<photo_menu::Choice>,
+    wants_export: Option<Action>,
 }
 
 fn visible_rows(
@@ -188,7 +217,7 @@ fn visible_rows(
         app.darkroom.show_row(&data);
         let result = card(ui, rect, &data, app, focus == Some(index), clicks);
         // The menu acts on the selection, so a photo that's right-clicked has to be part of it.
-        if result.clicked || result.right_clicked {
+        if result.clicked || result.right_clicked || result.drag_started {
             clicks.click = Some(index);
         }
         if result.double_clicked {
@@ -248,10 +277,19 @@ pub fn show(ui: &mut Ui, app: &mut App) {
     if let Some(kind) = clicks.wants_merge {
         app.state.apply(Action::PhotoMerge(kind));
     }
+    if clicks.wants_denoise {
+        app.state.apply(Action::Denoise);
+    }
     if clicks.wants_remove {
         app.state.ask_to_remove_selection();
     }
     if let Some(turn) = clicks.wants_turn {
         app.state.apply(Action::Turn(turn));
+    }
+    if let Some(choice) = clicks.menu_choice {
+        photo_menu::apply(&mut app.state, choice);
+    }
+    if let Some(action) = clicks.wants_export {
+        app.state.apply(action);
     }
 }

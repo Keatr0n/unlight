@@ -299,3 +299,35 @@ fn selective_filters_use_an_index() {
         assert!(plan.iter().any(|step| step.contains("USING")), "{filter:?}: {plan:?}");
     }
 }
+
+/// Twenty thousand bursts of five, stacked in one call. Tidying after each burst made this
+/// quadratic in the number of stacks.
+#[test]
+fn auto_stacking_many_bursts_in_a_big_library_is_linear() {
+    let test = TestCatalog::new();
+    seed_library(&test.dir.path().join("catalog.db"));
+    {
+        let conn = Connection::open(test.dir.path().join("catalog.db")).unwrap();
+        conn.execute(
+            "UPDATE photos SET capture_time = 1700000000 + (id / 5) * 60 + (id % 5)",
+            [],
+        )
+        .unwrap();
+    }
+    test.catalog.optimize().unwrap();
+    let everything = Filter { show_stacked: true, ..Filter::default() };
+    let rows = test
+        .catalog
+        .query(&everything, Sort::default(), Page { offset: 0, limit: 200_000 })
+        .unwrap();
+    let ids: Vec<_> = rows.into_iter().map(|row| row.variant).collect();
+    let started = Instant::now();
+    let made = test.catalog.auto_stack(&ids, 3).unwrap();
+    let took = started.elapsed();
+    println!("auto_stack of {} rows made {made} stacks in {took:?}", ids.len());
+    assert!(made >= 19_000, "{made}");
+    assert!(took < budget(Duration::from_secs(20)), "{took:?}");
+    let (rows, page_time) = timed(|| test.catalog.query(&Filter::default(), Sort::default(), PAGE).unwrap());
+    assert_eq!(rows.len() as u64, PAGE.limit);
+    assert!(page_time < budget(QUERY_BUDGET), "{page_time:?}");
+}

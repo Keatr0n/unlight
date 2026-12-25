@@ -36,6 +36,8 @@ fn settings(format: FormatSettings) -> ExportSettings {
         watermark: None,
         filename_template: "{name}".into(),
         collision: CollisionPolicy::Overwrite,
+        max_file_kb: None,
+        ppi: None,
     }
 }
 

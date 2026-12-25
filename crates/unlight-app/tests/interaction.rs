@@ -88,7 +88,7 @@ fn double_click_resets_a_slider() {
 }
 
 #[test]
-fn alt_drag_moves_a_tenth_as_far() {
+fn shift_drag_moves_a_tenth_as_far() {
     let mut harness = editing_app();
     let track = slider_rect(&harness, "Whites");
     let start = track.center();
@@ -98,14 +98,14 @@ fn alt_drag_moves_a_tenth_as_far() {
         pos: start,
         button: PointerButton::Primary,
         pressed: true,
-        modifiers: Modifiers::ALT,
+        modifiers: Modifiers::SHIFT,
     });
-    harness.event_modifiers(Event::PointerMoved(start), Modifiers::ALT);
+    harness.event_modifiers(Event::PointerMoved(start), Modifiers::SHIFT);
     harness.step();
     for stage in 1..=10 {
         harness.event_modifiers(
             Event::PointerMoved(start + vec2(stage as f32 * 4.0, 0.0)),
-            Modifiers::ALT,
+            Modifiers::SHIFT,
         );
         harness.step();
     }
@@ -368,6 +368,59 @@ fn a_portrait_photo_shows_upright() {
     harness.step();
     let photo = harness.state().viewport.photo_rect.expect("a photo on screen");
     assert!(photo.height() > photo.width(), "{photo:?}");
+}
+
+fn open_only(harness: &mut egui_kittest::Harness<'static, unlight_app::app::App>, only: Section) {
+    for section in Section::ALL {
+        harness.state_mut().state.set_section_open(section, section == only);
+    }
+    harness.step();
+    harness.step();
+}
+
+/// The slider and the Upright button of the same name, widest first.
+fn vertical_controls(harness: &egui_kittest::Harness<'static, unlight_app::app::App>) -> Vec<eframe::egui::Rect> {
+    let mut found: Vec<_> = harness.get_all_by_label("Vertical").map(|node| node.rect()).collect();
+    found.sort_by(|a, b| b.width().total_cmp(&a.width()));
+    found
+}
+
+#[test]
+fn the_vertical_slider_goes_vertically_on_a_portrait_photo() {
+    let mut harness = editing_raw(&synthetic_raw(600, 400, 6, [1.0; 3]), 1);
+    open_only(&mut harness, Section::Transform);
+    let controls = vertical_controls(&harness);
+    let (slider, button) = (controls[0], controls[controls.len() - 1]);
+    drag(&mut harness, slider.center(), slider.center() + vec2(40.0, 0.0));
+    let transform = &recipe(&harness).transform;
+    assert!(transform.horizontal > 5.0, "{transform:?}");
+    assert_eq!(transform.vertical, 0.0);
+
+    harness.state_mut().state.edit_mut().expect("photo").recipe.transform = Default::default();
+    harness.step();
+    harness.step();
+    harness.hover_at(button.center());
+    harness.step();
+    harness.drag_at(button.center());
+    harness.step();
+    harness.drop_at(button.center());
+    harness.step();
+    harness.step();
+    let transform = &recipe(&harness).transform;
+    assert_eq!(transform.upright, unlight_recipe::Upright::Vertical);
+    assert!(transform.upright_sideways);
+}
+
+#[test]
+fn the_vertical_slider_is_untouched_on_a_landscape_photo() {
+    let mut harness = editing_app();
+    open_only(&mut harness, Section::Transform);
+    let slider = vertical_controls(&harness)[0];
+    drag(&mut harness, slider.center(), slider.center() + vec2(40.0, 0.0));
+    let transform = &recipe(&harness).transform;
+    assert!(transform.vertical > 5.0, "{transform:?}");
+    assert_eq!(transform.horizontal, 0.0);
+    assert!(!transform.upright_sideways);
 }
 
 #[test]

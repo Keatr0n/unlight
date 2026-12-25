@@ -1,9 +1,11 @@
-//! Batch export on a worker. Each photo takes a few seconds, so this runs beside the UI, on
-//! the separate device `unlight_engine::export` opens for itself.
+//! Batch export on a worker. It describes the photos to `unlight_deliver`, which decodes, renders
+//! and encodes them on a device of its own, and turns what comes back into events for the UI.
 
-use crate::state::transfer::ExportFailure;
-use anyhow::{Context, Result, anyhow, bail};
-use chrono::{DateTime, Datelike, Local, Timelike};
+use crate::{
+    export_plan::{self, ExportPlan},
+    state::export::ExportFailure,
+};
+use anyhow::{Context, Result};
 use std::{
     path::{Path, PathBuf},
     sync::{
@@ -14,22 +16,23 @@ use std::{
     thread,
 };
 use unlight_catalog::{Catalog, VariantId};
-use unlight_engine::{ExportOptions, export};
-use unlight_output::{CaptureTime, ExportSettings, Image, ImageMetadata, write_image};
-use unlight_raw::Metadata;
-use unlight_recipe::Orientation;
+use unlight_deliver::{Batch, Event, Extras, Job, Original, SidecarWriter};
+use unlight_output::{CollisionPolicy, ExportSettings, ImageMetadata};
 
 pub enum ExportEvent {
     Started { name: String },
-    Finished { skipped: bool, device_losses: u32 },
+    /// `path` is the file that was written, or the one that was already there.
+    Finished { skipped: bool, device_losses: u32, path: Option<PathBuf> },
     Failed(ExportFailure),
     Done { cancelled: bool },
 }
 
+#[derive(Clone)]
 pub struct ExportJob {
     pub variants: Vec<VariantId>,
     pub settings: ExportSettings,
-    pub directory: PathBuf,
+    /// Where each file goes, what it's numbered and what it claims about its author.
+    pub plan: ExportPlan,
 }
 
 /// A running export. Dropping it cancels what's left and waits for the file in progress.
@@ -39,135 +42,132 @@ pub struct Exporter {
     thread: Option<thread::JoinHandle<()>>,
 }
 
-fn positive(value: f32) -> Option<f64> {
-    (value > 0.0).then_some(f64::from(value))
+/// What the plan adds to every file's metadata.
+fn extras(plan: &ExportPlan) -> Extras {
+    let present = |text: &str| {
+        let text = text.trim();
+        (!text.is_empty()).then(|| text.to_owned())
+    };
+    Extras {
+        custom_text: present(&plan.naming.custom_text),
+        creator: present(&plan.attribution.creator),
+        copyright: present(&plan.attribution.copyright),
+    }
 }
 
-fn named(value: &str) -> Option<String> {
-    (!value.is_empty()).then(|| value.to_owned())
+fn sidecar_for(catalog: &Arc<Catalog>, id: VariantId) -> SidecarWriter {
+    let catalog = catalog.clone();
+    Arc::new(move |destination: &Path| catalog.write_sidecar_copy(id, destination).map_err(|error| error.to_string()))
 }
 
-/// LibRaw turns the camera's wall clock into a timestamp using the local zone, so reading it
-/// back in that zone recovers what the camera recorded.
-fn capture_time(timestamp: i64) -> Option<CaptureTime> {
-    let local = DateTime::from_timestamp(timestamp, 0)?.with_timezone(&Local);
-    (timestamp > 0).then(|| CaptureTime {
-        year: local.year(),
-        month: local.month() as u8,
-        day: local.day() as u8,
-        hour: local.hour() as u8,
-        minute: local.minute() as u8,
-        second: local.second() as u8,
-        utc_offset_minutes: None,
+/// Describes one photo. A photo the catalog can't find becomes a job that fails with the reason
+/// and keeps its number.
+fn job_for(catalog: &Arc<Catalog>, id: VariantId, index: usize, plan: &ExportPlan) -> Job {
+    let lookup = || -> Result<Job> {
+        let variant = catalog.variant(id)?;
+        let photo = catalog.photo(variant.photo)?;
+        let name = photo
+            .path
+            .file_name()
+            .map_or_else(|| format!("photo {}", id.0), |name| name.to_string_lossy().into_owned());
+        // The sidecar is read, never written: an export doesn't touch the source folder.
+        let original = plan.original.then(|| Original {
+            sidecar: sidecar_for(catalog, id),
+            metadata: export_plan::metadata_from_catalog(&photo, variant.rating),
+        });
+        Ok(Job {
+            name,
+            path: photo.path,
+            recipe: variant.recipe.effective(),
+            orientation: variant.recipe.orientation,
+            rating: variant.rating,
+            problem: None,
+            sequence: plan.sequence_for(index),
+            extras: extras(plan),
+            original,
+        })
+    };
+    lookup().unwrap_or_else(|error| Job {
+        name: format!("photo {}", id.0),
+        path: PathBuf::new(),
+        recipe: Default::default(),
+        orientation: Default::default(),
+        rating: 0,
+        problem: Some(format!("{error:#}")),
+        sequence: plan.sequence_for(index),
+        extras: Extras::default(),
+        original: None,
     })
 }
 
-fn image_metadata(file: &Path, meta: &Metadata, sequence: u32, rating: u8) -> ImageMetadata {
-    ImageMetadata {
-        source_name: file
-            .file_stem()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned(),
-        sequence,
-        rating: (rating > 0).then_some(rating),
-        camera_make: named(&meta.make),
-        camera_model: named(&meta.model),
-        lens: named(&meta.lens),
-        capture_time: capture_time(meta.timestamp),
-        exposure_seconds: positive(meta.shutter),
-        f_number: positive(meta.aperture),
-        iso: (meta.iso > 0.0).then_some(meta.iso as u32),
-        focal_length_mm: positive(meta.focal_length),
-        ..ImageMetadata::default()
+/// With the files going beside the originals, an overwrite must not hit a camera file or a
+/// photo in the catalog. Answers the name to use instead when it would. It is asked when the
+/// file takes its name, in photo order, so two photos of one batch can't both pick the same.
+/// The name it is given is the finished one, and is used as it is.
+fn guard_originals(catalog: &Catalog, plan: &ExportPlan, settings: &ExportSettings) -> impl Fn(&Path, &str, &str) -> Option<String> {
+    let beside = plan.location.place == export_plan::Place::SameAsOriginal && settings.collision == CollisionPolicy::Overwrite;
+    move |directory, stem, extension| {
+        if !beside {
+            return None;
+        }
+        let is_photo = |name: &str| catalog.has_photo_named(directory, name).unwrap_or(true);
+        unused_name(directory, stem, extension, &is_photo)
     }
 }
 
-enum Outcome {
-    Written { device_losses: u32 },
-    Skipped { device_losses: u32 },
+/// `name_beside_originals` for what is in `directory` now.
+fn unused_name(directory: &Path, stem: &str, extension: &str, is_photo: &dyn Fn(&str) -> bool) -> Option<String> {
+    let siblings: Vec<String> = std::fs::read_dir(directory)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    export_plan::name_beside_originals(stem, extension, &siblings, is_photo)
 }
 
-fn export_one(
-    catalog: &Catalog,
-    id: VariantId,
-    sequence: u32,
-    settings: &ExportSettings,
-    directory: &Path,
-) -> Result<Outcome> {
-    let variant = catalog.variant(id)?;
-    let photo = catalog.photo(variant.photo)?;
-    if !photo.path.is_file() {
-        bail!("the file is missing: {}", photo.path.display());
-    }
-    let raw = unlight_raw::load(&photo.path).context("couldn't decode the raw file")?;
-    let options = ExportOptions {
-        output_space: settings.color_space,
-        mask_rasters: crate::mask_rasters(),
-        ..ExportOptions::default()
-    };
-    let rendered = export(&raw, &variant.recipe.effective(), &options)?;
-    let device_losses = rendered.device_losses;
-    let orientation = Orientation::from_libraw(raw.metadata.orientation).then(variant.recipe.orientation);
-    let (pixels, width, height) = orientation.apply(rendered.pixels, rendered.width, rendered.height);
-    let image = Image::new(width, height, settings.color_space, pixels)?;
-    let metadata = image_metadata(&photo.path, &raw.metadata, sequence, variant.rating);
-    match write_image(&image, settings, &metadata, directory) {
-        Ok(_) => Ok(Outcome::Written { device_losses }),
-        Err(unlight_output::Error::Skipped { .. }) => Ok(Outcome::Skipped { device_losses }),
-        Err(error) => Err(anyhow!(error)),
-    }
+fn locate(plan: &ExportPlan, job: &Job, metadata: &ImageMetadata) -> Result<PathBuf, String> {
+    plan.locate(&job.path, metadata).map_err(|error| format!("{error:#}"))
 }
 
-fn file_name_of(catalog: &Catalog, id: VariantId) -> String {
-    let path = catalog
-        .variant(id)
-        .and_then(|variant| Ok(catalog.photo(variant.photo)?.path));
-    path.ok()
-        .and_then(|path| path.file_name().map(|name| name.to_string_lossy().into_owned()))
-        .unwrap_or_else(|| format!("photo {}", id.0))
+fn translate(event: Event, variants: &[VariantId]) -> ExportEvent {
+    match event {
+        Event::Started { name, .. } => ExportEvent::Started { name },
+        Event::Finished { path, skipped, device_losses, .. } => ExportEvent::Finished { skipped, device_losses, path },
+        Event::Failed { index, name, message } => {
+            ExportEvent::Failed(ExportFailure { name, message, variant: variants.get(index).copied() })
+        }
+    }
 }
 
 fn run(
-    catalog: &Catalog,
+    catalog: &Arc<Catalog>,
     job: &ExportJob,
     cancel: &AtomicBool,
     events: &Sender<ExportEvent>,
-    wake: &dyn Fn(),
+    wake: &(dyn Fn() + Sync),
 ) {
     let send = |event: ExportEvent| {
         let _ = events.send(event);
         wake();
     };
-    if let Err(error) = std::fs::create_dir_all(&job.directory) {
+    if let Err(error) = job.plan.preflight() {
         send(ExportEvent::Failed(ExportFailure {
-            name: job.directory.display().to_string(),
-            message: error.to_string(),
+            name: "Export folder".to_owned(),
+            message: format!("{error:#}"),
+            variant: None,
         }));
         send(ExportEvent::Done { cancelled: false });
         return;
     }
-    for (index, id) in job.variants.iter().enumerate() {
-        if cancel.load(Ordering::SeqCst) {
-            send(ExportEvent::Done { cancelled: true });
-            return;
-        }
-        let name = file_name_of(catalog, *id);
-        send(ExportEvent::Started { name: name.clone() });
-        match export_one(catalog, *id, index as u32 + 1, &job.settings, &job.directory) {
-            Ok(Outcome::Written { device_losses }) => {
-                send(ExportEvent::Finished { skipped: false, device_losses });
-            }
-            Ok(Outcome::Skipped { device_losses }) => {
-                send(ExportEvent::Finished { skipped: true, device_losses });
-            }
-            Err(error) => send(ExportEvent::Failed(ExportFailure {
-                name,
-                message: format!("{error:#}"),
-            })),
-        }
-    }
-    send(ExportEvent::Done { cancelled: false });
+    let jobs = job.variants.iter().enumerate().map(|(index, id)| job_for(catalog, *id, index, &job.plan)).collect();
+    let locator = |photo: &Job, metadata: &ImageMetadata| locate(&job.plan, photo, metadata);
+    let guard = guard_originals(catalog, &job.plan, &job.settings);
+    let mut batch = Batch::new(jobs, &job.settings, Path::new(""));
+    batch.options.mask_rasters = crate::mask_rasters();
+    batch.locate = Some(&locator);
+    batch.guard = Some(&guard);
+    let summary = unlight_deliver::run(&batch, cancel, &|event| send(translate(event, &job.variants)));
+    send(ExportEvent::Done { cancelled: summary.cancelled });
 }
 
 impl Exporter {
@@ -179,11 +179,7 @@ impl Exporter {
             .name("unlight-export".into())
             .spawn(move || run(&catalog, &job, &flag, &sender, wake.as_ref()))
             .context("starting the export thread")?;
-        Ok(Self {
-            cancel,
-            events,
-            thread: Some(thread),
-        })
+        Ok(Self { cancel, events, thread: Some(thread) })
     }
 
     pub fn cancel(&self) {
@@ -207,20 +203,22 @@ impl Drop for Exporter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
-    fn metadata_leaves_out_what_the_file_lacks() {
-        let meta = Metadata {
-            make: "Acme".into(),
-            iso: 400.0,
-            ..Metadata::default()
-        };
-        let converted = image_metadata(Path::new("/a/IMG_1.ARW"), &meta, 3, 0);
-        assert_eq!(converted.source_name, "IMG_1");
-        assert_eq!(converted.sequence, 3);
-        assert_eq!(converted.camera_make.as_deref(), Some("Acme"));
-        assert_eq!(converted.camera_model, None);
-        assert_eq!(converted.iso, Some(400));
-        assert_eq!(converted.rating, None);
+    fn a_name_with_braces_is_looked_for_as_it_is() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::write(directory.path().join("a{b}.jpg"), b"x").unwrap();
+        fs::write(directory.path().join("a{b}-1.jpg"), b"x").unwrap();
+        let photo = |name: &str| name == "a{b}.jpg";
+        assert_eq!(unused_name(directory.path(), "a{b}", "jpg", &photo).as_deref(), Some("a{b}-2"));
+    }
+
+    #[test]
+    fn a_name_that_is_not_a_photo_in_the_folder_is_left_alone() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::write(directory.path().join("shot.jpg"), b"x").unwrap();
+        assert_eq!(unused_name(directory.path(), "shot", "jpg", &|_| false), None);
+        assert_eq!(unused_name(directory.path(), "shot", "jpg", &|_| true).as_deref(), Some("shot-1"));
     }
 }

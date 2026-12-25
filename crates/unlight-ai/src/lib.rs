@@ -17,7 +17,7 @@ mod store;
 mod worker;
 
 pub use cancel::CancelToken;
-pub use denoise::LinearImage;
+pub use denoise::{DenoiseOptions, Denoised, LinearImage, exposure_gain, preview_size, tile_count};
 pub use download::Progress;
 pub use error::{Error, Result};
 pub use image::{RgbImage, Turn, WORKING_EDGE, working_size};

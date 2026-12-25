@@ -57,13 +57,13 @@ fn applies(mask: &Mask) -> bool {
 }
 
 pub(crate) fn local_noise(masks: &[Mask]) -> LocalNoise {
-    let noise = || masks.iter().filter(|mask| applies(mask)).map(|mask| mask.adjustments.noise);
+    let noise = || masks.iter().filter(|mask| applies(mask)).map(|mask| mask.applied().noise);
     LocalNoise { cleaner: noise().any(|value| value > 0.0), rawer: noise().any(|value| value < 0.0) }
 }
 
 /// Whether anything in a recipe's masks reaches the sharpening stage.
 pub(crate) fn local_sharpening(masks: &[Mask]) -> bool {
-    masks.iter().any(|mask| applies(mask) && mask.adjustments.sharpness != 0.0)
+    masks.iter().any(|mask| applies(mask) && mask.applied().sharpness != 0.0)
 }
 
 pub(crate) fn cleaner_settings(global: &NoiseReduction) -> NoiseReduction {

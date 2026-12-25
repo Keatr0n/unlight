@@ -236,6 +236,9 @@ fn check_compatible(frames: &[Frame]) -> Result<()> {
     if let Some(frame) = frames.iter().find(|frame| (frame.width, frame.height) != (first.width, first.height)) {
         return Err(MergeError::SizeMismatch(frame.path.clone()));
     }
+    if let Some(frame) = frames.iter().find(|frame| frame.metadata.orientation != first.metadata.orientation) {
+        return Err(MergeError::OrientationMismatch(frame.path.clone()));
+    }
     Ok(())
 }
 
@@ -559,6 +562,16 @@ mod tests {
         let mut set = bracket(&[0.0, 1.0]);
         set.frames[1].width = 100;
         assert!(matches!(merge_hdr(&set, &HdrOptions::default(), &Progress::default()), Err(MergeError::SizeMismatch(_))));
+    }
+
+    #[test]
+    fn frames_shot_with_the_camera_held_differently_are_refused() {
+        let mut set = bracket(&[0.0, 1.0]);
+        set.frames[1].metadata.orientation = 6;
+        assert!(matches!(
+            merge_hdr(&set, &HdrOptions::default(), &Progress::default()),
+            Err(MergeError::OrientationMismatch(_))
+        ));
     }
 
     #[test]

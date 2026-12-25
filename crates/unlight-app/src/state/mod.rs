@@ -4,12 +4,15 @@
 pub mod clipboard;
 pub mod crop;
 pub mod dates;
+pub mod denoise;
 pub mod edit;
+pub mod export;
 pub mod guides;
 pub mod history;
 pub mod library;
 pub mod local;
 pub mod merge;
+pub mod organise;
 pub mod profiles;
 pub mod proof;
 pub mod rules;
@@ -34,9 +37,11 @@ use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
 };
-use transfer::{ExportForm, ExportRun, ImportPhase, ImportState};
+use crate::export_prefs::{ExportConfig, ExportPrefs};
+use export::{ExportForm, ExportQueue};
+use transfer::{ImportPhase, ImportState, count_of};
 use unlight_catalog::{
-    Collection, CollectionId, Filter, Flag, Folder, FolderFilter, FolderId, Keyword, Label, LibraryRow, Photo, PhotoId,
+    Collection, CollectionId, Filter, Flag, Folder, FolderFilter, FolderId, Keyword, KeywordId, Label, LibraryRow, Photo, PhotoId,
     PhotoStatus, Preset, PresetId, VariantId,
 };
 use unlight_recipe::{Crop, GuideLine, Recipe, Upright};
@@ -46,6 +51,10 @@ use write::Write;
 const STATUS_SECONDS: f64 = 2.5;
 /// Neighbours kept decoded either side of the current photo.
 const DECODE_REACH: usize = 1;
+/// Photos beyond the decoded ones whose raws are unpacked into memory, the way you're going.
+const WARM_AHEAD: usize = 4;
+/// And the way you came, where the last few are the likeliest to be wanted again.
+const WARM_BEHIND: usize = 2;
 /// Neighbours whose previews are kept ready, so stepping to them is instant.
 const PREVIEW_REACH: usize = 3;
 /// Edits kept in memory. Everything is in the catalog, this just keeps stepping back cheap.
@@ -153,12 +162,17 @@ pub enum Dialog {
     SavePreset { name: String, group: String },
     ApplyPresetPart(PresetId),
     NewCollection { name: String },
+    NewSet { name: String, parent: Option<CollectionId> },
     SmartCollection,
     Import,
     Export,
     PhotoMerge,
+    Denoise,
     RemovePhotos { variants: Vec<VariantId> },
     RemoveFolder { folder: FolderId, name: String },
+    Shortcuts,
+    /// Refine or delete the rejected photos.
+    RemoveRejected { trash: bool, variants: Vec<VariantId>, hidden: usize, source: String },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -171,7 +185,16 @@ pub enum StatusKind {
 pub struct Status {
     pub text: String,
     pub kind: StatusKind,
+    /// A button on the message, for what it is about.
+    pub action: Option<StatusAction>,
     expires: f64,
+}
+
+/// What a status message's button does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatusAction {
+    /// Selects this photo in the library.
+    Show(VariantId),
 }
 
 /// Requests the state can't carry out itself.
@@ -185,12 +208,22 @@ pub enum Effect {
         focus: Option<PathBuf>,
     },
     CancelImport,
-    StartExport,
-    CancelExport,
+    /// Stops a run, or takes it off the queue if it hasn't started.
+    CancelExport(u64),
+    /// Runs the photos of a run that failed again.
+    RetryExport(u64),
+    /// Shows a folder in the file manager.
+    RevealFolder(PathBuf),
     StartMerge,
     CancelMerge,
+    /// Queues the photos in the Denoise dialog, with the recipes they start from.
+    StartDenoise,
     ConstrainCrop,
     SelectAll,
+    /// Lists the rejects in the current source and opens the dialog for them.
+    CountRejects,
+    /// Opens the folder, or the folder a file is in, in the system file manager.
+    ShowInFileManager(PathBuf),
     AutoTone,
     RescanProfiles,
     OpenProfileFolder,
@@ -202,6 +235,10 @@ pub enum Effect {
 pub enum FolderUse {
     Import,
     Export,
+    /// Not a folder: the font file for a text watermark.
+    ExportFont,
+    /// Not a folder: the PNG for an image watermark.
+    ExportWatermark,
 }
 
 /// Where a photo's raw decode stands.
@@ -224,6 +261,24 @@ pub struct CatalogLists {
     pub lenses: Vec<String>,
     /// Photos whose sidecar changed on disk while the catalog had changes of its own.
     pub sidecar_conflicts: Vec<PhotoId>,
+    pub collection_counts: HashMap<CollectionId, u64>,
+    pub keyword_counts: HashMap<KeywordId, u64>,
+    pub catalog_counts: CatalogCounts,
+    /// Where `B` sends photos, if not the Quick Collection.
+    pub target_collection: Option<CollectionId>,
+}
+
+/// The sizes of the built-in views in the Catalog section.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CatalogCounts {
+    pub all: u64,
+    pub quick: u64,
+    pub last_import: u64,
+    pub recently_edited: u64,
+    pub unflagged: u64,
+    pub no_keywords: u64,
+    pub missing: u64,
+    pub rejected: u64,
 }
 
 /// The dates typed into the filter bar, kept as typed while they don't parse yet.
@@ -239,9 +294,12 @@ pub struct AppState {
     pub library: Library,
     pub edits: HashMap<VariantId, PhotoEdit>,
     pub lists: CatalogLists,
+    pub sources: organise::SourcesState,
     /// The focused photo's file details.
     pub photo: Option<Photo>,
     pub keywords: Vec<Keyword>,
+    /// With several photos selected, how many carry each of `keywords`. Empty for one photo.
+    pub keyword_coverage: HashMap<KeywordId, usize>,
     pub view: ViewState,
     pub tool: Tool,
     pub crop_tool: CropTool,
@@ -263,14 +321,24 @@ pub struct AppState {
     #[cfg(feature = "ai")]
     pub ai: crate::ai_tools::AiTools,
     pub writes: Vec<Write>,
+    pub lists_pending: bool,
+    /// Move to the next photo after rating or flagging.
+    pub auto_advance: bool,
+    lists_wanted: bool,
     pub now: f64,
     pub gesture_active: bool,
     pub device_lost: bool,
     pub import: ImportState,
     pub export_form: Option<ExportForm>,
-    pub export_run: Option<ExportRun>,
+    pub export: ExportQueue,
+    /// Remembered between runs, and saved by the app whenever it changes.
+    pub export_prefs: ExportPrefs,
     pub merge_form: Option<merge::MergeForm>,
     pub merge_run: Option<merge::MergeRun>,
+    pub denoise_form: Option<denoise::DenoiseForm>,
+    pub denoise_run: Option<denoise::DenoiseRun>,
+    #[cfg(feature = "ai")]
+    pub denoise: crate::denoise::Denoiser,
     pub smart_editor: Option<SmartEditor>,
     pub date_form: DateForm,
     pub keyword_entry: String,
@@ -295,8 +363,10 @@ impl Default for AppState {
             library: Library::new(),
             edits: HashMap::new(),
             lists: CatalogLists::default(),
+            sources: Default::default(),
             photo: None,
             keywords: Vec::new(),
+            keyword_coverage: HashMap::new(),
             view: ViewState::default(),
             tool: Tool::default(),
             crop_tool: CropTool::default(),
@@ -317,14 +387,22 @@ impl Default for AppState {
             #[cfg(feature = "ai")]
             ai: Default::default(),
             writes: Vec::new(),
+            lists_pending: false,
+            auto_advance: false,
+            lists_wanted: false,
             now: 0.0,
             gesture_active: false,
             device_lost: false,
             import: ImportState::default(),
             export_form: None,
-            export_run: None,
+            export: ExportQueue::default(),
+            export_prefs: ExportPrefs::default(),
             merge_form: None,
             merge_run: None,
+            denoise_form: None,
+            denoise_run: None,
+            #[cfg(feature = "ai")]
+            denoise: Default::default(),
             smart_editor: None,
             date_form: DateForm::default(),
             keyword_entry: String::new(),
@@ -345,6 +423,23 @@ impl AppState {
         self.set_status(text, StatusKind::Info);
     }
 
+    /// A message with a button.
+    pub fn notify_with(&mut self, text: impl Into<String>, action: StatusAction) {
+        self.set_status(text, StatusKind::Info);
+        if let Some(status) = &mut self.status {
+            status.action = Some(action);
+        }
+    }
+
+    /// Does what the status message's button says.
+    pub fn run_status_action(&mut self) {
+        let Some(StatusAction::Show(variant)) = self.status.take().and_then(|status| status.action)
+        else {
+            return;
+        };
+        self.library.select_variant(variant);
+    }
+
     pub fn report_error(&mut self, text: impl Into<String>) {
         self.set_status(text, StatusKind::Error);
     }
@@ -358,6 +453,7 @@ impl AppState {
         self.status = Some(Status {
             text: text.into(),
             kind,
+            action: None,
             expires: self.now + seconds,
         });
     }
@@ -430,6 +526,14 @@ impl AppState {
             .collect()
     }
 
+    /// Photos past the decoded neighbours worth unpacking now, favouring the direction of
+    /// travel. They cost memory and a worker, but no GPU.
+    pub fn warm_neighbours(&self, forwards: bool) -> Vec<LibraryRow> {
+        let ahead = self.library.rows_away(forwards, DECODE_REACH + 1, WARM_AHEAD);
+        let behind = self.library.rows_away(!forwards, DECODE_REACH + 1, WARM_BEHIND);
+        ahead.into_iter().chain(behind).cloned().collect()
+    }
+
     /// Photos whose previews should be ready before the user gets to them.
     pub fn preview_neighbours(&self) -> Vec<LibraryRow> {
         self.library
@@ -494,6 +598,20 @@ impl AppState {
         }
     }
 
+    /// The sidebar's counts are stale. Asking is coalesced, so a run of ratings costs one read.
+    pub fn counts_changed(&mut self) {
+        self.lists_wanted = true;
+    }
+
+    pub fn take_lists_request(&mut self) -> bool {
+        let ask = self.lists_wanted && !self.lists_pending;
+        if ask {
+            self.lists_wanted = false;
+            self.lists_pending = true;
+        }
+        ask
+    }
+
     pub fn take_writes(&mut self) -> Vec<Write> {
         std::mem::take(&mut self.writes)
     }
@@ -540,8 +658,23 @@ impl AppState {
             Action::ShowSurvey => self.show_library(LibraryView::Survey),
             Action::ShowDevelop => self.module = Module::Develop,
             Action::SetFlag(Flag::Reject) if self.tool == Tool::Crop => self.flip_crop(),
-            Action::SetFlag(flag) => self.set_flag(flag),
-            Action::SetRating(rating) => self.set_rating(rating),
+            Action::SetFlag(flag) => {
+                self.set_flag(flag);
+                self.advance_if_auto();
+            }
+            Action::SetRating(rating) => {
+                self.set_rating(rating);
+                self.advance_if_auto();
+            }
+            Action::RateAndAdvance(rating) => {
+                self.set_rating(rating);
+                self.step_photo(1);
+            }
+            Action::FlagAndAdvance(flag) => {
+                self.set_flag(flag);
+                self.step_photo(1);
+            }
+            Action::ToggleAutoAdvance => self.auto_advance = !self.auto_advance,
             Action::ToggleLabel(label) => self.toggle_label(label),
             Action::NextPhoto => self.step_photo(1),
             Action::PreviousPhoto => self.step_photo(-1),
@@ -596,6 +729,7 @@ impl AppState {
             Action::ResetAll => self.reset_all(),
             Action::ToggleBlackAndWhite => self.toggle_black_and_white(),
             Action::AutoTone => self.effects.push(Effect::AutoTone),
+            Action::ToggleSoftProof if self.module == Module::Library => self.toggle_stack_collapsed(),
             Action::ToggleSoftProof => self.toggle_soft_proof(),
             Action::ToggleGamutWarning => self.proof.gamut_warning = !self.proof.gamut_warning,
             Action::VirtualCopy => {
@@ -605,7 +739,10 @@ impl AppState {
             }
             Action::OpenImport => self.open_import(),
             Action::OpenExport => self.open_export(),
+            Action::ExportWithPrevious => self.export_with_previous(),
+            Action::ExportPreset(index) => self.export_with_preset(index),
             Action::PhotoMerge(kind) => self.open_merge(kind),
+            Action::Denoise => self.open_denoise(),
             Action::Confirm => self.confirm(),
             Action::Cancel => self.cancel(),
             Action::ToggleAspectLock => self.toggle_aspect_lock(),
@@ -613,7 +750,16 @@ impl AppState {
             Action::ToolSmaller => self.resize_tool(-1),
             Action::ToolLarger => self.resize_tool(1),
             Action::DeleteSelected => self.delete_selected(),
+            Action::ShowShortcuts => self.dialog = Some(Dialog::Shortcuts),
             Action::Turn(turn) => self.turn_selection(turn),
+            Action::ToggleQuickCollection => self.toggle_quick_collection(),
+            Action::StackPhotos => self.stack_selection(),
+            Action::UnstackPhotos => self.unstack_selection(),
+            Action::ToggleStackCollapsed => self.toggle_stack_collapsed(),
+            Action::SetStackCover => self.set_stack_cover(),
+            Action::AutoStack => self.auto_stack(),
+            Action::StackWithCopies => self.stack_with_copies(),
+            Action::ShowInFileManager => self.show_selection_in_file_manager(),
         }
     }
 
@@ -629,7 +775,7 @@ impl AppState {
         if focused.is_some()
             && let Some(edit) = self.edit_mut()
         {
-            edit.recipe.orientation = edit.recipe.orientation.then(turn);
+            edit.recipe.turn(turn);
             edit.note(turn_label(turn), "", Step::New);
         }
         if !others.is_empty() {
@@ -721,6 +867,12 @@ impl AppState {
         });
     }
 
+    fn advance_if_auto(&mut self) {
+        if self.auto_advance && self.library.selection_len() > 0 {
+            self.step_photo(1);
+        }
+    }
+
     fn toggle_label(&mut self, label: Label) {
         let Some(current) = self.focused().map(|row| row.label) else {
             return;
@@ -750,6 +902,7 @@ impl AppState {
                 && edit.recipe.transform.upright != Upright::Guided
             {
                 edit.recipe.transform.upright = Upright::Guided;
+                edit.recipe.transform.upright_sideways = false;
                 edit.note("Upright", "Guided", Step::New);
             }
         }
@@ -770,6 +923,9 @@ impl AppState {
 
     fn cancel(&mut self) {
         if self.dialog.take().is_some() {
+            return;
+        }
+        if self.step_back_in_masks() {
             return;
         }
         if self.tool == Tool::Crop
@@ -821,9 +977,16 @@ impl AppState {
         self.dialog = None;
         if let Some(edit) = self.edit() {
             let selection = self.copy_selection;
-            self.clipboard = Some(CopiedSettings::new(edit.recipe.clone(), selection));
+            let shown = self.shown_orientation(&edit.recipe);
+            self.clipboard = Some(CopiedSettings::new(edit.recipe.clone(), selection).shown_as(shown));
             self.notify(format!("Copied {} setting groups", selection.count()));
         }
+    }
+
+    /// How the open photo is shown: the way the camera held it, then the user's turns.
+    fn shown_orientation(&self, recipe: &Recipe) -> Orientation {
+        let camera = self.photo.as_ref().map_or(Orientation::Normal, |photo| Orientation::from_libraw(photo.orientation));
+        camera.then(recipe.orientation)
     }
 
     fn paste_settings(&mut self) {
@@ -838,8 +1001,12 @@ impl AppState {
             .into_iter()
             .filter(|id| Some(*id) != focused)
             .collect();
+        let target_shown = self.edit().map(|edit| self.shown_orientation(&edit.recipe));
         if let Some(edit) = self.edit_mut() {
-            copied.paste_onto(&mut edit.recipe);
+            match target_shown {
+                Some(shown) => copied.paste_onto_shown_as(&mut edit.recipe, shown),
+                None => copied.paste_onto(&mut edit.recipe),
+            }
             edit.note("Paste Settings", "", Step::New);
         }
         let count = others.len() + 1;
@@ -849,11 +1016,19 @@ impl AppState {
                 settings: Box::new(copied),
             });
         }
-        self.notify(if count > 1 {
+        let mut message = if count > 1 {
             format!("Settings pasted onto {count} photos")
         } else {
             "Settings pasted".to_owned()
-        });
+        };
+        let left_behind = left_behind(&self.clipboard);
+        if left_behind > 0 {
+            message.push_str(&format!(
+                ". {} not copied: it only fits its own photo, so use Select Subject or Select Sky there",
+                count_of(left_behind, "AI mask was", "AI masks were")
+            ));
+        }
+        self.notify(message);
     }
 
     fn reset_all(&mut self) {
@@ -964,15 +1139,134 @@ impl AppState {
         self.dialog = Some(Dialog::PhotoMerge);
     }
 
+    /// The photos AI Denoise would work on, with what is wrong with any it can't.
+    pub fn denoise_sources(&self) -> (Vec<denoise::DenoiseSource>, Vec<String>) {
+        let mut sources = Vec::new();
+        let mut refused = Vec::new();
+        for row in self.library.selected_rows() {
+            let name = row
+                .path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            match denoise::denoise_problem(&row.path) {
+                Some(problem) => refused.push(format!("{name} is {problem}")),
+                None if sources
+                    .iter()
+                    .any(|source: &denoise::DenoiseSource| source.path == row.path) => {}
+                None => sources.push(denoise::DenoiseSource {
+                    variant: row.variant,
+                    path: row.path.clone(),
+                    size: [row.width, row.height],
+                }),
+            }
+        }
+        (sources, refused)
+    }
+
+    /// Whether Denoise can start on what's selected.
+    pub fn can_denoise(&self) -> bool {
+        cfg!(feature = "ai")
+            && self.denoise_run.is_none()
+            && !self.library.selected_rows().is_empty()
+    }
+
+    fn open_denoise(&mut self) {
+        if !cfg!(feature = "ai") {
+            self.notify("This build has no AI tools");
+            return;
+        }
+        if self.denoise_run.is_some() {
+            self.dialog = Some(Dialog::Denoise);
+            return;
+        }
+        let (sources, refused) = self.denoise_sources();
+        if sources.is_empty() {
+            let reason = refused
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "Select a photo to denoise".to_owned());
+            self.notify(reason);
+            return;
+        }
+        if let Some(reason) = refused.first() {
+            self.notify(format!("{reason}, so it was left out"));
+        }
+        self.denoise_form = Some(denoise::DenoiseForm::new(sources));
+        self.dialog = Some(Dialog::Denoise);
+    }
+
     fn open_export(&mut self) {
         if self.library.selection().is_empty() {
             self.notify("Select some photos to export");
             return;
         }
-        if self.export_form.is_none() {
-            self.export_form = ExportForm::new(String::new());
-        }
+        self.export_form = Some(ExportForm::new(&self.export_prefs));
         self.dialog = Some(Dialog::Export);
+    }
+
+    /// Queues one run per pass over the selection, and remembers the settings of the first.
+    fn queue_export(&mut self, passes: Vec<export::Pass>) {
+        let variants = self.library.selection();
+        if variants.is_empty() {
+            self.notify("Select some photos to export");
+            return;
+        }
+        if let Some((_, first)) = passes.first() {
+            self.export_prefs.remember(first);
+        }
+        for (name, config) in passes {
+            let label = format!("{name}, {}", transfer::count_of(variants.len(), "photo", "photos"));
+            self.export.enqueue(label, variants.clone(), &config);
+        }
+        self.dialog = None;
+        self.export_form = None;
+    }
+
+    /// Starts what the dialog is set up to do: its settings, and each preset ticked.
+    pub fn start_export_from_form(&mut self) {
+        let Some(form) = &self.export_form else {
+            return;
+        };
+        let passes = form.passes();
+        self.queue_export(passes);
+    }
+
+    fn export_with_previous(&mut self) {
+        if self.library.selection().is_empty() {
+            self.notify("Select some photos to export");
+        } else if self.export_prefs.last.has_destination() {
+            let config = self.export_prefs.last.clone();
+            self.queue_export(vec![("Previous settings".to_owned(), config)]);
+        } else {
+            self.notify("Choose where to export first");
+            self.open_export();
+        }
+    }
+
+    fn export_with_preset(&mut self, index: usize) {
+        let presets = self.export_prefs.presets();
+        let Some(preset) = presets.get(index) else {
+            return;
+        };
+        let mut config = preset.config.clone();
+        if config.location.folder.is_empty() {
+            config.location.folder.clone_from(&self.export_prefs.last.location.folder);
+            config.location.place = self.export_prefs.last.location.place;
+        }
+        if config.has_destination() {
+            self.queue_export(vec![(preset.name.clone(), config)]);
+        } else {
+            self.notify("Choose where to export first");
+            self.open_export();
+            if let Some(form) = &mut self.export_form {
+                form.choose_preset(index);
+            }
+        }
+    }
+
+    pub fn last_export_config(&self) -> &ExportConfig {
+        &self.export_prefs.last
     }
 
     /// Saves the ticked groups of the current edit as a preset.
@@ -994,7 +1288,7 @@ impl AppState {
         let settings = if only_selected {
             narrow_preset(&preset.settings, &self.copy_selection)
         } else {
-            preset.settings.clone()
+            clipboard::portable_preset(&preset.settings)
         };
         let Some(edit) = self.edit_mut() else {
             return;
@@ -1011,6 +1305,12 @@ impl AppState {
     pub fn preset_named(&self, id: PresetId) -> Option<&Preset> {
         self.lists.presets.iter().find(|preset| preset.id == id)
     }
+}
+
+fn left_behind(clipboard: &Option<CopiedSettings>) -> usize {
+    clipboard
+        .as_ref()
+        .map_or(0, CopiedSettings::masks_left_behind)
 }
 
 #[cfg(test)]
@@ -1031,6 +1331,17 @@ mod tests {
 
     fn edit_field(state: &mut AppState, change: impl Fn(&mut Recipe)) {
         change(&mut state.edit_mut().expect("a photo").recipe);
+    }
+
+    #[test]
+    fn turning_the_open_photo_hands_vertical_upright_the_other_axis() {
+        let mut state = state_with_photos(1);
+        edit_field(&mut state, |recipe| recipe.transform.upright = Upright::Vertical);
+        state.apply(Action::Turn(Orientation::RotateCw));
+        let transform = state.edit().expect("edit").recipe.transform.clone();
+        assert!(transform.upright_sideways);
+        state.apply(Action::Turn(Orientation::RotateCcw));
+        assert!(!state.edit().expect("edit").recipe.transform.upright_sideways);
     }
 
     #[test]
@@ -1249,6 +1560,44 @@ mod tests {
         let mut state = state_with_photos(1);
         state.apply(Action::OpenExport);
         assert_eq!(state.dialog, Some(Dialog::Export));
+    }
+
+    #[test]
+    fn export_with_previous_goes_straight_to_the_queue_once_a_folder_is_known() {
+        let mut state = state_with_photos(1);
+        state.apply(Action::ExportWithPrevious);
+        assert_eq!(state.dialog, Some(Dialog::Export), "no folder yet, so it asks");
+        state.dialog = None;
+        state.export_prefs.last.location.folder = "/out".into();
+        state.apply(Action::ExportWithPrevious);
+        assert_eq!(state.dialog, None);
+        assert_eq!(state.export.requests.len(), 1);
+        assert_eq!(state.export.requests[0].variants.len(), state.library.selection().len());
+        assert_eq!(state.export.runs[0].total, state.library.selection().len());
+    }
+
+    #[test]
+    fn a_preset_export_borrows_the_last_folder_and_queues_one_run() {
+        let mut state = state_with_photos(1);
+        state.export_prefs.last.location.folder = "/out".into();
+        state.apply(Action::ExportPreset(1));
+        assert_eq!(state.export.requests.len(), 1);
+        assert_eq!(state.export.requests[0].plan.location.folder, "/out");
+        assert!(state.export.runs[0].label.starts_with("Web JPEG"));
+        assert_eq!(state.export_prefs.last.location.folder, "/out");
+    }
+
+    #[test]
+    fn the_dialog_queues_the_current_settings_and_every_ticked_preset() {
+        let mut state = state_with_photos(1);
+        state.export_prefs.last.location.folder = "/out".into();
+        state.apply(Action::OpenExport);
+        let form = state.export_form.as_mut().unwrap();
+        form.ticked.extend([1, 3]);
+        state.start_export_from_form();
+        assert_eq!(state.export.requests.len(), 3);
+        assert_eq!(state.dialog, None);
+        assert!(state.export_prefs.dirty || state.export_prefs.last.location.folder == "/out");
     }
 
     #[test]

@@ -58,6 +58,8 @@ fn settings(format: FormatSettings) -> ExportSettings {
         watermark: None,
         filename_template: "{name}".into(),
         collision: CollisionPolicy::Unique,
+        max_file_kb: None,
+        ppi: None,
     }
 }
 
@@ -89,6 +91,8 @@ fn metadata() -> ImageMetadata {
             longitude: 2.2945,
             altitude: Some(35.0),
         }),
+        custom_text: None,
+        ppi: None,
     }
 }
 
@@ -643,4 +647,75 @@ fn icc_profile_is_public_and_parses() {
     for space in OutputSpace::ALL {
         assert!(lcms2::Profile::new_icc(&icc_profile(space).unwrap()).is_ok());
     }
+}
+
+
+#[test]
+fn a_size_limit_lowers_jpeg_quality_and_ppi_reaches_the_file() {
+    let directory = tempdir().unwrap();
+    let noisy: Vec<f32> = (0..300u32 * 200 * 3)
+        .map(|i| ((i.wrapping_mul(2_654_435_761) >> 13) % 1000) as f32 / 1000.0)
+        .collect();
+    let image = Image::new(300, 200, OutputSpace::Srgb, noisy).unwrap();
+    let unlimited = write_image(&image, &settings(JPEG), &metadata(), directory.path()).unwrap();
+    let full = fs::metadata(&unlimited).unwrap().len();
+    let limited = ExportSettings {
+        max_file_kb: Some((full / 1024 / 2) as u32),
+        ppi: Some(240),
+        filename_template: "{name}_small".into(),
+        ..settings(JPEG)
+    };
+    let path = write_image(&image, &limited, &metadata(), directory.path()).unwrap();
+    let size = fs::metadata(&path).unwrap().len();
+    assert!(size <= full / 2, "{size} bytes, limit {}", full / 2);
+    let bytes = fs::read(&path).unwrap();
+    let exif = Reader::new().read_from_container(&mut Cursor::new(&bytes)).unwrap();
+    let x = exif.get_field(Tag::XResolution, In::PRIMARY).unwrap();
+    assert!(matches!(&x.value, exif::Value::Rational(values) if values[0].num == 240));
+}
+
+#[test]
+fn a_size_limit_holds_for_a_photo_big_enough_to_be_encoded_in_strips() {
+    let directory = tempdir().unwrap();
+    // 4.3 MP at Fast effort takes the parallel strip encoder, so the search has to measure it.
+    let (width, height) = (2400u32, 1800u32);
+    let noisy: Vec<f32> = (0..width * height * 3)
+        .map(|i| ((i.wrapping_mul(2_654_435_761) >> 13) % 1000) as f32 / 1000.0)
+        .collect();
+    let image = Image::new(width, height, OutputSpace::Srgb, noisy).unwrap();
+    let unlimited = write_image(&image, &settings(JPEG), &metadata(), directory.path()).unwrap();
+    let full = fs::metadata(&unlimited).unwrap().len();
+    let limit = full / 3;
+    let limited = ExportSettings {
+        max_file_kb: Some((limit / 1024) as u32),
+        filename_template: "{name}_limited".into(),
+        ..settings(JPEG)
+    };
+    let path = write_image(&image, &limited, &metadata(), directory.path()).unwrap();
+    let size = fs::metadata(&path).unwrap().len();
+    assert!(size <= u64::from(limited.max_file_kb.unwrap()) * 1024, "{size} bytes against {limit}");
+    assert!(size > limit / 4, "the search shouldn't give up far below the limit: {size} of {limit}");
+    let mut decoder = zune_jpeg::JpegDecoder::new(zune_core::bytestream::ZCursor::new(fs::read(&path).unwrap()));
+    decoder.decode().unwrap();
+    assert_eq!(decoder.dimensions(), Some((width as usize, height as usize)));
+}
+
+#[test]
+fn a_limit_only_whole_scans_can_reach_is_still_met_on_a_photo_encoded_in_strips() {
+    let directory = tempdir().unwrap();
+    let (width, height) = (2400u32, 1800u32);
+    let noisy: Vec<f32> = (0..width * height * 3)
+        .map(|i| ((i.wrapping_mul(2_654_435_761) >> 13) % 1000) as f32 / 1000.0)
+        .collect();
+    let image = Image::new(width, height, OutputSpace::Srgb, noisy).unwrap();
+    // A limit nothing can meet gives the smallest file there is, which is the target to beat.
+    let impossible = ExportSettings { max_file_kb: Some(1), filename_template: "{name}_floor".into(), ..settings(JPEG) };
+    let floor = fs::metadata(write_image(&image, &impossible, &metadata(), directory.path()).unwrap()).unwrap().len();
+    let reachable = ExportSettings {
+        max_file_kb: Some(floor.div_ceil(1024) as u32),
+        filename_template: "{name}_reachable".into(),
+        ..settings(JPEG)
+    };
+    let size = fs::metadata(write_image(&image, &reachable, &metadata(), directory.path()).unwrap()).unwrap().len();
+    assert!(size <= u64::from(reachable.max_file_kb.unwrap()) * 1024, "{size} bytes against a floor of {floor}");
 }

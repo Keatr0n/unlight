@@ -67,3 +67,45 @@ pub(super) fn folder(ui: &mut Ui, state: &mut AppState, folder: FolderId, name: 
         state.remove_folder(folder);
     }
 }
+
+/// Refining the rejects. Taking them out of the catalog is the default; sending the files to
+/// the trash is a separate choice that has to be ticked, and never deletes for good.
+pub(super) fn rejected(
+    ui: &mut Ui,
+    state: &mut AppState,
+    mut trash: bool,
+    variants: Vec<VariantId>,
+    hidden: usize,
+    source: &str,
+) {
+    ui.set_width(WIDTH);
+    let count = variants.len();
+    title(ui, WIDTH, &format!("Remove {} Rejected?", count_of(count, "Photo", "Photos")));
+    note(ui, &format!("Rejected photos in {source} leave the catalog with their edits. This can't be undone."));
+    if hidden > 0 {
+        note(ui, &format!("{hidden} of them are folded away inside stacks."));
+    }
+    note(ui, "A photo with a virtual copy that isn't rejected is kept.");
+    ui.add_space(theme::GRID * 2.0);
+    let before = trash;
+    crate::ui::widgets::controls::check_row(ui, &mut trash, "Also move the files to the trash");
+    if trash {
+        note(ui, "Each file and its sidecar go to your desktop trash, where you can restore them.");
+    } else {
+        note(ui, "The files stay on disk.");
+    }
+    ui.add_space(theme::GRID * 3.0);
+    let confirm = if trash { "Remove and Trash" } else { "Remove from Catalog" };
+    match button_row(ui, WIDTH, &[("Cancel", false), (confirm, true)]) {
+        Some(0) => state.apply(Action::Cancel),
+        Some(1) => {
+            state.remove_rejected(variants, trash);
+            return;
+        }
+        _ => {}
+    }
+    if trash != before {
+        let source = source.to_owned();
+        state.dialog = Some(crate::state::Dialog::RemoveRejected { trash, variants, hidden, source });
+    }
+}

@@ -179,7 +179,7 @@ pub(crate) struct RepairPipelines {
 }
 
 impl RepairPipelines {
-    pub(crate) fn new(device: &wgpu::Device, full_format: &str) -> Self {
+    pub(crate) fn new(device: &crate::pipelines::Compiler, full_format: &str) -> Self {
         let repair = [include_str!("shaders/repair.wgsl")];
         Self {
             preview: compile(device, "repair preview", &repair, &[("{{OUTPUT_FORMAT}}", "rgba16float")]),

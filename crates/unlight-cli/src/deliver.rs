@@ -1,60 +1,105 @@
-//! The whole path from a raw file to a finished, tagged image on disk.
+//! The whole path from raw files to finished, tagged images on disk.
 
-use anyhow::{Context, Result, anyhow};
-use chrono::{DateTime, Datelike, Local, Timelike};
-use std::{path::Path, time::Instant};
-use unlight_engine::{ExportOptions, export};
-use unlight_output::{CaptureTime, ExportPreset, Image, ImageMetadata, write_image};
-use unlight_raw::Metadata;
-use unlight_recipe::{Orientation, Recipe};
+use anyhow::{Context, Result, anyhow, bail};
+use std::{
+    path::{Path, PathBuf},
+    sync::atomic::AtomicBool,
+    time::Duration,
+};
+use unlight_deliver::{Batch, Event, Extras, Job, Summary, Timings};
+use unlight_output::ExportPreset;
+use unlight_recipe::Recipe;
 
-fn positive(value: f32) -> Option<f64> {
-    (value > 0.0).then_some(f64::from(value))
+pub struct Options {
+    pub timings: bool,
+    pub serial: bool,
+    pub gpu_workers: usize,
 }
 
-fn named(value: &str) -> Option<String> {
-    (!value.is_empty()).then(|| value.to_owned())
+/// The presets saved by the app's export dialog, if it has been used.
+fn saved_presets() -> Vec<ExportPreset> {
+    let base = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| Path::new(&home).join(".local/share")));
+    base.and_then(|base| std::fs::read(base.join("unlight/export.json")).ok())
+        .map(|bytes| unlight_output::user_presets(&bytes))
+        .unwrap_or_default()
 }
 
-/// LibRaw turns the camera's wall clock into a timestamp using the local zone, so reading it
-/// back in that zone recovers what the camera recorded.
-fn capture_time(timestamp: i64) -> Option<CaptureTime> {
-    let local = DateTime::from_timestamp(timestamp, 0)?.with_timezone(&Local);
-    (timestamp > 0).then(|| CaptureTime {
-        year: local.year(),
-        month: local.month() as u8,
-        day: local.day() as u8,
-        hour: local.hour() as u8,
-        minute: local.minute() as u8,
-        second: local.second() as u8,
-        utc_offset_minutes: None,
-    })
-}
-
-fn image_metadata(file: &Path, meta: &Metadata, sequence: u32) -> ImageMetadata {
-    ImageMetadata {
-        source_name: file.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
-        sequence,
-        camera_make: named(&meta.make),
-        camera_model: named(&meta.model),
-        lens: named(&meta.lens),
-        capture_time: capture_time(meta.timestamp),
-        exposure_seconds: positive(meta.shutter),
-        f_number: positive(meta.aperture),
-        iso: (meta.iso > 0.0).then_some(meta.iso as u32),
-        focal_length_mm: positive(meta.focal_length),
-        ..ImageMetadata::default()
-    }
+/// The built-in presets, then the user's own.
+fn all_presets() -> Vec<ExportPreset> {
+    let mut presets = ExportPreset::builtin();
+    presets.extend(saved_presets());
+    presets
 }
 
 pub fn list_presets() {
-    for preset in ExportPreset::builtin() {
+    for preset in all_presets() {
         println!("{}", preset.name);
     }
 }
 
-pub fn run(files: &[impl AsRef<Path>], directory: &Path, preset: &str, recipe: &Recipe) -> Result<()> {
-    let presets = ExportPreset::builtin();
+fn job(file: &Path, recipe: &Recipe, index: usize) -> Job {
+    Job {
+        name: file.display().to_string(),
+        path: file.to_owned(),
+        recipe: recipe.clone(),
+        orientation: recipe.orientation,
+        rating: 0,
+        problem: None,
+        sequence: index as u32 + 1,
+        extras: Extras::default(),
+        original: None,
+    }
+}
+
+fn report(event: Event) {
+    match event {
+        Event::Finished { path: Some(path), skipped: false, .. } => println!("{}", path.display()),
+        Event::Finished { .. } | Event::Started { .. } => {}
+        Event::Failed { name, message, .. } => eprintln!("{name}: {message}"),
+    }
+}
+
+fn seconds(duration: Duration) -> String {
+    format!("{:7.2} s", duration.as_secs_f64())
+}
+
+fn print_timings(timings: &Timings) {
+    let rows = [
+        ("decode", timings.decode),
+        ("device, upload, pyramid", timings.open),
+        ("demosaic and repairs", timings.prepare),
+        ("tiles", timings.tiles),
+        ("orient, resize, encode", timings.encode),
+        ("publish", timings.publish),
+    ];
+    println!("stage totals, summed over photos and threads:");
+    for (name, duration) in rows {
+        println!("  {name:<26}{}", seconds(duration));
+    }
+}
+
+fn print_summary(summary: &Summary, options: &Options) {
+    let done = summary.written + summary.skipped;
+    let each = if done > 0 { summary.elapsed.as_secs_f64() / done as f64 } else { 0.0 };
+    println!(
+        "{} written, {} skipped, {} failed in {:.2} s ({each:.2} s per photo)",
+        summary.written,
+        summary.skipped,
+        summary.failed,
+        summary.elapsed.as_secs_f64()
+    );
+    if summary.device_losses > 0 {
+        println!("{} device losses recovered", summary.device_losses);
+    }
+    if options.timings && !options.serial {
+        print_timings(&summary.timings);
+    }
+}
+
+pub fn run(files: &[impl AsRef<Path>], directory: &Path, preset: &str, recipe: &Recipe, options: &Options) -> Result<()> {
+    let presets = all_presets();
     let settings = &presets
         .iter()
         .find(|candidate| candidate.name.eq_ignore_ascii_case(preset))
@@ -63,18 +108,19 @@ pub fn run(files: &[impl AsRef<Path>], directory: &Path, preset: &str, recipe: &
     std::fs::create_dir_all(directory)
         .with_context(|| format!("creating {}", directory.display()))?;
 
-    let options = ExportOptions { output_space: settings.color_space, ..ExportOptions::default() };
-    for (index, file) in files.iter().enumerate() {
-        let file = file.as_ref();
-        let start = Instant::now();
-        let raw = unlight_raw::load(file).with_context(|| format!("decoding {}", file.display()))?;
-        let rendered = export(&raw, recipe, &options)?;
-        let orientation = Orientation::from_libraw(raw.metadata.orientation).then(recipe.orientation);
-        let (pixels, width, height) = orientation.apply(rendered.pixels, rendered.width, rendered.height);
-        let image = Image::new(width, height, settings.color_space, pixels)?;
-        let metadata = image_metadata(file, &raw.metadata, index as u32 + 1);
-        let path = write_image(&image, settings, &metadata, directory)?;
-        println!("{} ({:.2} s)", path.display(), start.elapsed().as_secs_f64());
+    let jobs: Vec<Job> = files.iter().enumerate().map(|(index, file)| job(file.as_ref(), recipe, index)).collect();
+    let mut batch = Batch::new(jobs, settings, directory);
+    batch.gpu_workers = options.gpu_workers;
+    let cancel = AtomicBool::new(false);
+    let summary = if options.serial {
+        unlight_deliver::run_serial(&batch, &cancel, &report)
+    } else {
+        unlight_deliver::run(&batch, &cancel, &report)
+    };
+    print_summary(&summary, options);
+    if summary.failed > 0 {
+        bail!("{} of {} photos failed", summary.failed, files.len());
     }
     Ok(())
 }
+

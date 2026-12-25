@@ -60,7 +60,13 @@ pub enum Action {
     VirtualCopy,
     OpenImport,
     OpenExport,
+    /// Exports the selection with the settings of the last export, without asking.
+    ExportWithPrevious,
+    /// Exports the selection with a preset, by its place in the preset list.
+    ExportPreset(usize),
     PhotoMerge(MergeKind),
+    /// Opens AI Denoise for the selected photos.
+    Denoise,
     /// Turns or flips the selection, as seen on screen.
     Turn(Orientation),
     Confirm,
@@ -70,6 +76,20 @@ pub enum Action {
     ToolSmaller,
     ToolLarger,
     DeleteSelected,
+    ShowShortcuts,
+    ToggleQuickCollection,
+    /// Rates, then moves to the next photo, whatever the auto-advance setting.
+    RateAndAdvance(u8),
+    FlagAndAdvance(Flag),
+    ToggleAutoAdvance,
+    StackPhotos,
+    UnstackPhotos,
+    /// Collapses or expands the focused photo's stack. `S` does this in the Library.
+    ToggleStackCollapsed,
+    SetStackCover,
+    AutoStack,
+    StackWithCopies,
+    ShowInFileManager,
 }
 
 const NONE: Modifiers = Modifiers::NONE;
@@ -81,16 +101,25 @@ const CTRL_SHIFT: Modifiers = Modifiers {
     ..Modifiers::COMMAND
 };
 
+const CTRL_ALT_SHIFT: Modifiers = Modifiers {
+    shift: true,
+    alt: true,
+    ..Modifiers::COMMAND
+};
+
 /// Checked in order, so longer chords come first.
 pub const BINDINGS: &[(Modifiers, Key, Action)] = &[
+    (CTRL_ALT_SHIFT, Key::E, Action::ExportWithPrevious),
     (CTRL_SHIFT, Key::Z, Action::Redo),
     (CTRL_SHIFT, Key::C, Action::CopySettings),
     (CTRL_SHIFT, Key::V, Action::PasteSettings),
     (CTRL_SHIFT, Key::R, Action::ResetAll),
+    (CTRL_SHIFT, Key::G, Action::UnstackPhotos),
     (CTRL_SHIFT, Key::E, Action::OpenExport),
     (CTRL_SHIFT, Key::I, Action::OpenImport),
     (CTRL, Key::OpenBracket, Action::Turn(Orientation::RotateCcw)),
     (CTRL, Key::CloseBracket, Action::Turn(Orientation::RotateCw)),
+    (CTRL, Key::G, Action::StackPhotos),
     (CTRL, Key::H, Action::PhotoMerge(MergeKind::Hdr)),
     (CTRL, Key::M, Action::PhotoMerge(MergeKind::Panorama)),
     (CTRL, Key::Z, Action::Undo),
@@ -104,12 +133,22 @@ pub const BINDINGS: &[(Modifiers, Key, Action)] = &[
     (CTRL, Key::Minus, Action::ZoomOut),
     (SHIFT, Key::Tab, Action::ToggleAllPanels),
     (SHIFT, Key::S, Action::ToggleGamutWarning),
+    (SHIFT, Key::P, Action::FlagAndAdvance(Flag::Pick)),
+    (SHIFT, Key::X, Action::FlagAndAdvance(Flag::Reject)),
+    (SHIFT, Key::U, Action::FlagAndAdvance(Flag::Unflagged)),
+    (SHIFT, Key::Num0, Action::RateAndAdvance(0)),
+    (SHIFT, Key::Num1, Action::RateAndAdvance(1)),
+    (SHIFT, Key::Num2, Action::RateAndAdvance(2)),
+    (SHIFT, Key::Num3, Action::RateAndAdvance(3)),
+    (SHIFT, Key::Num4, Action::RateAndAdvance(4)),
+    (SHIFT, Key::Num5, Action::RateAndAdvance(5)),
     (ALT, Key::Y, Action::CompareSplit),
     (NONE, Key::G, Action::ShowGrid),
     (NONE, Key::D, Action::ShowDevelop),
     (NONE, Key::E, Action::ShowLoupe),
     (NONE, Key::C, Action::ShowCompare),
     (NONE, Key::N, Action::ShowSurvey),
+    (NONE, Key::B, Action::ToggleQuickCollection),
     (NONE, Key::P, Action::SetFlag(Flag::Pick)),
     (NONE, Key::X, Action::SetFlag(Flag::Reject)),
     (NONE, Key::U, Action::SetFlag(Flag::Unflagged)),
@@ -147,6 +186,7 @@ pub const BINDINGS: &[(Modifiers, Key, Action)] = &[
     (NONE, Key::A, Action::ToggleAspectLock),
     (NONE, Key::Enter, Action::Confirm),
     (NONE, Key::Escape, Action::Cancel),
+    (NONE, Key::Questionmark, Action::ShowShortcuts),
 ];
 
 /// The key for an action as text, such as `Ctrl+Shift+Z`.
@@ -154,7 +194,7 @@ pub fn shortcut_text(action: Action) -> Option<String> {
     let (modifiers, key, _) = BINDINGS.iter().find(|(_, _, bound)| *bound == action)?;
     let shortcut = KeyboardShortcut::new(*modifiers, *key);
     let text = shortcut.format(&ModifierNames::NAMES, false);
-    Some(text.replace("OpenBracket", "[").replace("CloseBracket", "]"))
+    Some(text.replace("OpenBracket", "[").replace("CloseBracket", "]").replace("Questionmark", "?"))
 }
 
 /// Tooltip text that teaches the shortcut.

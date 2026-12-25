@@ -57,6 +57,7 @@ fn form_view(ui: &mut Ui, state: &mut AppState) {
     let heading = match form.kind {
         MergeKind::Hdr => "HDR Merge",
         MergeKind::Panorama => "Panorama Merge",
+        MergeKind::Denoised => "Denoise",
     };
     title(ui, WIDTH, heading);
     ui.label(RichText::new(count_of(form.sources.len(), "photo", "photos")).color(theme::TEXT_DIM));
@@ -64,6 +65,7 @@ fn form_view(ui: &mut Ui, state: &mut AppState) {
     match form.kind {
         MergeKind::Hdr => hdr_options(ui, form),
         MergeKind::Panorama => panorama_options(ui, form),
+        MergeKind::Denoised => {}
     }
     ui.add_space(theme::GRID * 3.0);
     match button_row(ui, WIDTH, &[("Cancel", false), ("Merge", true)]) {

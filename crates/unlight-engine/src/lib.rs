@@ -40,7 +40,7 @@ pub use demosaic::xtrans_hex_table;
 pub use error::{EngineError, Result};
 pub use unlight_color::output::OutputSpace;
 pub use export::{
-    ExportOptions, ExportedImage, FaultInjection, ReducedScene, export, export_with_scene, read_reduced, read_scene,
+    ExportEngine, ExportOptions, ExportedImage, FaultInjection, ReducedScene, StageTimes, export, export_with_scene, read_reduced, read_scene,
 };
 pub use geometry::{Geometry, Optics, ViewRect};
 pub use gpu::GpuContext;
@@ -56,7 +56,7 @@ pub use unlight_color::{
     BUILT_IN_PROFILE, ProfileChoices, ProfileLibrary, ProofIntent, ProofLut, profile_directory,
 };
 pub use scheduler::{SchedulerConfig, Tile, TileScheduler};
-pub use session::{Session, ViewRequest, ViewTarget};
+pub use session::{PendingHistogram, Session, ViewRequest, ViewTarget};
 pub use source::{Preview, SourceImage};
 pub use stall::{StallOutcome, stall_device};
 pub use timing::{FrameTimings, GpuProfiler};

@@ -376,3 +376,50 @@ fn nothing_is_written_outside_the_given_directory() {
         .collect();
     assert_eq!(source_dir_files.len(), 2, "{source_dir_files:?}");
 }
+
+fn flat(shade: u8) -> RgbaImage {
+    RgbaImage { width: 64, height: 48, pixels: [shade, shade, shade, 255].repeat(64 * 48) }
+}
+
+#[test]
+fn a_render_is_stored_beside_the_embedded_preview_and_survives_a_restart() {
+    let fixture = Fixture::new();
+    let path = fixture.raw("a.dng", with_preview(800, 600));
+    let cache = fixture.cache(NO_LIMIT);
+    let fingerprint = Fingerprint([7; 16]);
+    cache.get(&source(&path, 7, 0), PreviewSize::Grid).unwrap();
+    assert!(cache.get_render(fingerprint, 11, PreviewSize::Grid).is_none());
+
+    cache.put_render(fingerprint, 11, PreviewSize::Grid, &flat(200)).unwrap();
+    let render = cache.get_render(fingerprint, 11, PreviewSize::Grid).unwrap();
+    assert!(pixel(&render, 3, 3)[0].abs_diff(200) < 4);
+    assert!(is_red(pixel(&cache.get_cached(fingerprint, PreviewSize::Grid).unwrap(), 50, 50)));
+    drop(cache);
+
+    let reopened = fixture.cache(NO_LIMIT);
+    assert!(reopened.get_render(fingerprint, 11, PreviewSize::Grid).is_some());
+    assert!(reopened.get_render(fingerprint, 12, PreviewSize::Grid).is_none());
+    assert!(reopened.get_cached(fingerprint, PreviewSize::Grid).is_some(), "embedded files stay valid");
+}
+
+#[test]
+fn an_older_look_of_a_photo_is_evicted_before_anything_useful() {
+    let fixture = Fixture::new();
+    let probe = fixture.cache(NO_LIMIT);
+    probe.put_render(Fingerprint([0; 16]), 1, PreviewSize::Grid, &flat(90)).unwrap();
+    let entry_bytes = probe.total_bytes();
+    drop(probe);
+    fs::remove_dir_all(fixture.dir.path().join("cache")).unwrap();
+
+    let cache = fixture.cache(entry_bytes * 3 + entry_bytes / 2);
+    let (edited, other) = (Fingerprint([1; 16]), Fingerprint([2; 16]));
+    cache.put_render(edited, 100, PreviewSize::Grid, &flat(90)).unwrap();
+    cache.put_render(other, 5, PreviewSize::Grid, &flat(90)).unwrap();
+    cache.put_render(edited, 200, PreviewSize::Grid, &flat(120)).unwrap();
+    cache.put_render(other, 6, PreviewSize::Grid, &flat(90)).unwrap();
+
+    assert!(cache.get_render(edited, 100, PreviewSize::Grid).is_none(), "the old look went first");
+    assert!(cache.get_render(edited, 200, PreviewSize::Grid).is_some());
+    assert!(cache.get_render(other, 5, PreviewSize::Grid).is_some());
+    assert!(cache.get_render(other, 6, PreviewSize::Grid).is_some());
+}

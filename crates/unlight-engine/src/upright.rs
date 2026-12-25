@@ -329,6 +329,20 @@ pub fn solve(mode: Upright, segments: &[Segment], guides: &[Segment], focal: f64
     }
 }
 
+/// Solves with x and y swapped, so the modes that favour the vertical favour the sensor's
+/// horizontal instead. Swapping axes is a reflection, which keeps a camera rotation one.
+pub fn solve_sideways(mode: Upright, segments: &[Segment], guides: &[Segment], focal: f64) -> Option<Mat3> {
+    let swap = |segment: &Segment| Segment {
+        start: [segment.start[1], segment.start[0]],
+        end: [segment.end[1], segment.end[0]],
+    };
+    let segments: Vec<Segment> = segments.iter().map(swap).collect();
+    let guides: Vec<Segment> = guides.iter().map(swap).collect();
+    solve(mode, &segments, &guides, focal).map(|matrix| mul(&SWAP_XY, &mul(&matrix, &SWAP_XY)))
+}
+
+const SWAP_XY: Mat3 = [[0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -545,5 +559,19 @@ mod tests {
         let guides = [segment(&rolled, [-0.5, 0.0], [0.5, 0.0])];
         let correction = solve(Upright::Guided, &[], &guides, FOCAL).unwrap();
         assert!(axis_error(&correction, &guides) < 0.01);
+    }
+
+    #[test]
+    fn sideways_vertical_fixes_a_photo_shot_on_its_side_like_the_upright_one() {
+        let segments = facade(&camera(&mul(&pitch(8.0), &roll(2.0))));
+        let turned: Vec<Segment> = segments
+            .iter()
+            .map(|s| Segment { start: [s.start[1], s.start[0]], end: [s.end[1], s.end[0]] })
+            .collect();
+        let upright = solve(Upright::Vertical, &segments, &[], FOCAL).unwrap();
+        let sideways = solve_sideways(Upright::Vertical, &turned, &[], FOCAL).unwrap();
+        assert!(axis_error(&upright, &segments) < 0.5);
+        assert!(axis_error(&sideways, &turned) < 0.5, "{}", axis_error(&sideways, &turned));
+        assert_ne!(solve(Upright::Vertical, &turned, &[], FOCAL), Some(sideways));
     }
 }

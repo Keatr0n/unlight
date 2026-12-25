@@ -3,7 +3,7 @@
 
 use super::clipboard::CopiedSettings;
 use unlight_catalog::{
-    CollectionId, Flag, FolderId, KeywordId, Label, PartialRecipe, PhotoId, PresetId, SmartRules, SnapshotId,
+    CollectionId, Filter, Flag, FolderId, KeywordId, Label, PartialRecipe, PhotoId, PresetId, SmartRules, SnapshotId,
     VariantId,
 };
 use unlight_recipe::{Orientation, Recipe};
@@ -14,6 +14,21 @@ pub enum Write {
         variant: VariantId,
         recipe: Box<Recipe>,
         label: String,
+    },
+    /// Adds the file a job made from `source` to the catalog, starting from the recipe
+    /// `source` has when this runs, with noise reduction taken out, and with its rating, flag,
+    /// label, keywords and collections. One transaction, so it happens whole or not at all.
+    AddDenoised {
+        path: std::path::PathBuf,
+        source: VariantId,
+        /// Whether to move the user to the new photo, because they were waiting for it.
+        select: bool,
+    },
+    /// Adds a mask to a variant that isn't open for editing, such as an AI selection that
+    /// finished after the user moved on to another photo.
+    AppendMask {
+        variant: VariantId,
+        mask: Box<unlight_recipe::Mask>,
     },
     Undo(VariantId),
     Redo(VariantId),
@@ -69,6 +84,64 @@ pub enum Write {
         rules: SmartRules,
     },
     DeleteCollection(CollectionId),
+    NewCollection {
+        name: String,
+        parent: Option<CollectionId>,
+        is_set: bool,
+    },
+    RenameCollection {
+        collection: CollectionId,
+        name: String,
+    },
+    MoveCollection {
+        collection: CollectionId,
+        parent: Option<CollectionId>,
+    },
+    DuplicateCollection(CollectionId),
+    /// Where `B` sends photos. `None` is the Quick Collection.
+    SetTargetCollection(Option<CollectionId>),
+    /// Adds the photos to the target collection, or takes them out if every one is already in.
+    ToggleTarget(Vec<VariantId>),
+    EmptyCollection(CollectionId),
+    /// Drops onto the Quick Collection, which may not exist yet.
+    AddToQuick(Vec<VariantId>),
+    /// Tags photos with an existing keyword, as when they're dropped on it.
+    TagWithKeyword {
+        variants: Vec<VariantId>,
+        keyword: KeywordId,
+    },
+    RenameKeyword {
+        keyword: KeywordId,
+        name: String,
+    },
+    DeleteKeyword(KeywordId),
+    MergeKeyword {
+        from: KeywordId,
+        into: KeywordId,
+    },
+    Stack(Vec<VariantId>),
+    Unstack(Vec<VariantId>),
+    SetStacksCollapsed {
+        variants: Vec<VariantId>,
+        collapsed: bool,
+    },
+    SetAllStacksCollapsed(bool),
+    SetStackCover(VariantId),
+    AutoStack {
+        variants: Vec<VariantId>,
+        gap_seconds: i64,
+    },
+    StackWithCopies(Vec<VariantId>),
+    /// Takes every rejected photo out of the catalog, and its file to the trash if asked.
+    RemoveRejected {
+        variants: Vec<VariantId>,
+        trash: bool,
+    },
+    /// Auto-stacks everything a filter matches, which can be more than is loaded.
+    AutoStackView {
+        filter: Filter,
+        gap_seconds: i64,
+    },
     SavePreset {
         group: String,
         name: String,

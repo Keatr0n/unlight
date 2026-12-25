@@ -59,7 +59,11 @@ fn single_node(node: &[u8], side: u64, output_channels: u64) -> Vec<u8> {
     bytes(1, node, &mut graph);
     bytes(2, b"test", &mut graph);
     bytes(11, &value_info("image", [1, 3, side, side]), &mut graph);
-    bytes(12, &value_info("result", [1, output_channels, side, side]), &mut graph);
+    bytes(
+        12,
+        &value_info("result", [1, output_channels, side, side]),
+        &mut graph,
+    );
 
     let mut opset = Vec::new();
     number(2, 13, &mut opset);
@@ -103,7 +107,10 @@ fn describe(bytes: &[u8], task: Task, network: Network) -> Model {
         task,
         url: "https://example.com/generated.onnx".into(),
         size: bytes.len() as u64,
-        sha256: Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect(),
+        sha256: Sha256::digest(bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect(),
         licence: "MIT".into(),
         licence_url: "https://example.com/LICENSE".into(),
         network,
@@ -121,7 +128,19 @@ pub fn segmentation(bytes: &[u8], side: u32) -> Model {
 }
 
 pub fn restoration(bytes: &[u8], tile: u32, overlap: u32) -> Model {
-    describe(bytes, Task::Denoise, Network::Restoration(RestorationSpec { tile, overlap }))
+    restoration_in_lanes(bytes, tile, overlap, 1)
+}
+
+pub fn restoration_in_lanes(bytes: &[u8], tile: u32, overlap: u32, lanes: usize) -> Model {
+    describe(
+        bytes,
+        Task::Denoise,
+        Network::Restoration(RestorationSpec {
+            tile,
+            overlap,
+            lanes,
+        }),
+    )
 }
 
 /// True when ONNX Runtime can be found. `nix flake check` and the dev shell both provide it.

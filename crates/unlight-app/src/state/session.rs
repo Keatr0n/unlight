@@ -24,7 +24,7 @@ impl Session {
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         let json = serde_json::to_vec(self).map_err(std::io::Error::other)?;
-        fs::write(path, json)
+        crate::atomic_write::write_atomically(path, &json)
     }
 }
 
@@ -47,5 +47,15 @@ mod tests {
         fs::write(&path, b"not json").unwrap();
         assert_eq!(Session::load(&path), Session::default());
         fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn saving_leaves_no_partial_file_behind() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("session.json");
+        Session { develop: true, ..Session::default() }.save(&path).unwrap();
+        Session::default().save(&path).unwrap();
+        assert_eq!(Session::load(&path), Session::default());
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
     }
 }

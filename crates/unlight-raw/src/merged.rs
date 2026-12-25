@@ -35,6 +35,8 @@ const MAX_EDGE: u32 = 1 << 20;
 pub enum MergeKind {
     Hdr,
     Panorama,
+    /// One photo that went through AI Denoise. It is stored like a merge of one frame.
+    Denoised,
 }
 
 impl MergeKind {
@@ -42,6 +44,7 @@ impl MergeKind {
         match self {
             Self::Hdr => "HDR",
             Self::Panorama => "Panorama",
+            Self::Denoised => "Denoised",
         }
     }
 }
@@ -203,7 +206,7 @@ pub fn write(path: &Path, photo: &MergedPhoto<'_>) -> Result<()> {
         .collect::<std::io::Result<_>>()
         .map_err(|error| malformed(path, error))?;
 
-    let temporary = path.with_extension(format!("{EXTENSION}.tmp{}", std::process::id()));
+    let temporary = temporary_path(path);
     let written = (|| -> std::io::Result<()> {
         let mut file = std::io::BufWriter::new(File::create(&temporary)?);
         file.write_all(&MAGIC)?;
@@ -228,6 +231,12 @@ pub fn write(path: &Path, photo: &MergedPhoto<'_>) -> Result<()> {
         let _ = fs::remove_file(&temporary);
         malformed(path, error)
     })
+}
+
+/// Where `write` builds a file before moving it into place, so a caller that is stopped
+/// part-way can clear it away.
+pub fn temporary_path(path: &Path) -> std::path::PathBuf {
+    path.with_extension(format!("{EXTENSION}.tmp{}", std::process::id()))
 }
 
 struct Layout {

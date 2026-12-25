@@ -16,7 +16,24 @@ enum Part<'a> {
     Sequence,
     Camera,
     Rating,
+    Text,
+    Year,
+    Month,
+    Day,
 }
+
+/// Every token a template understands and what it stands for, for editors that offer them.
+pub const TOKENS: [(&str, &str); 9] = [
+    ("name", "Original file name"),
+    ("date", "Capture date, 2026-03-14"),
+    ("year", "Capture year"),
+    ("month", "Capture month"),
+    ("day", "Capture day"),
+    ("seq", "Sequence number"),
+    ("camera", "Camera model"),
+    ("rating", "Star rating"),
+    ("text", "Custom text"),
+];
 
 fn parse(template: &str) -> Result<Vec<Part<'_>>> {
     let mut parts = Vec::new();
@@ -38,6 +55,10 @@ fn parse(template: &str) -> Result<Vec<Part<'_>>> {
             "seq" => Part::Sequence,
             "camera" => Part::Camera,
             "rating" => Part::Rating,
+            "text" => Part::Text,
+            "year" => Part::Year,
+            "month" => Part::Month,
+            "day" => Part::Day,
             other => return Err(Error::Template(format!("unknown token `{{{other}}}`"))),
         });
         rest = &rest[close + 1..];
@@ -45,7 +66,8 @@ fn parse(template: &str) -> Result<Vec<Part<'_>>> {
     Ok(parts)
 }
 
-pub(crate) fn validate(template: &str) -> Result<()> {
+/// Checks that a template parses, so an editor can say so while the user types.
+pub fn validate(template: &str) -> Result<()> {
     parse(template).map(drop)
 }
 
@@ -89,8 +111,9 @@ fn sanitize(raw: &str) -> String {
     }
 }
 
-/// The file name without its extension.
-pub(crate) fn render(template: &str, metadata: &ImageMetadata) -> Result<String> {
+/// The file name without its extension. Always one safe path component, so it also serves for
+/// a subfolder.
+pub fn render(template: &str, metadata: &ImageMetadata) -> Result<String> {
     let mut stem = String::new();
     for part in parse(template)? {
         match part {
@@ -109,6 +132,19 @@ pub(crate) fn render(template: &str, metadata: &ImageMetadata) -> Result<String>
                 stem.push_str(camera.map_or("unknown-camera", String::as_str));
             }
             Part::Rating => stem.push_str(&metadata.rating.unwrap_or(0).to_string()),
+            Part::Text => stem.push_str(metadata.custom_text.as_deref().unwrap_or_default()),
+            Part::Year => match &metadata.capture_time {
+                Some(time) => stem.push_str(&format!("{:04}", time.year)),
+                None => stem.push_str("0000"),
+            },
+            Part::Month => match &metadata.capture_time {
+                Some(time) => stem.push_str(&format!("{:02}", time.month)),
+                None => stem.push_str("00"),
+            },
+            Part::Day => match &metadata.capture_time {
+                Some(time) => stem.push_str(&format!("{:02}", time.day)),
+                None => stem.push_str("00"),
+            },
         }
     }
     Ok(sanitize(&stem))
@@ -162,6 +198,25 @@ mod tests {
     fn every_token_expands() {
         let stem = render("{date}_{camera}_{name}_{seq}_{rating}", &metadata()).unwrap();
         assert_eq!(stem, "2026-03-14_ILCE-7RM5_DSC0001_0042_4");
+    }
+
+    #[test]
+    fn date_parts_and_custom_text_expand() {
+        let mut meta = metadata();
+        meta.custom_text = Some("wedding".into());
+        assert_eq!(
+            render("{text}_{year}{month}{day}_{name}", &meta).unwrap(),
+            "wedding_20260314_DSC0001"
+        );
+        let undated = ImageMetadata::default();
+        assert_eq!(render("{year}-{month}-{day}", &undated).unwrap(), "0000-00-00");
+    }
+
+    #[test]
+    fn every_listed_token_is_accepted() {
+        for (token, _) in TOKENS {
+            assert!(validate(&format!("{{{token}}}")).is_ok(), "{token}");
+        }
     }
 
     #[test]

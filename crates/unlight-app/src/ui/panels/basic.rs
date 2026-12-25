@@ -1,4 +1,4 @@
-use super::{PanelContext, PanelRequest, param};
+use super::{PanelContext, PanelRequest, param, param_lit};
 use crate::{
     action::{Action, tip},
     state::{
@@ -6,11 +6,12 @@ use crate::{
         profiles::{ProfileEntry, profile_menu},
     },
     ui::{
-        theme,
+        histogram_zones, theme,
         widgets::{
             controls::{divider, icon_button, segmented_with_hint, subheading, text_button},
+            histogram::Zone,
             icons::Icon,
-            slider::{Scale, Slider, Spec},
+            slider::{Reveals, Scale, Slider, Spec},
         },
     },
 };
@@ -19,16 +20,19 @@ use unlight_recipe::{Recipe, WhiteBalance};
 
 const TEMPERATURE: Spec = Spec::range("Temp", 2000.0, 50000.0)
     .scale(Scale::Reciprocal)
-    .decimals(0, 50.0);
-const TINT: Spec = Spec::bipolar("Tint", 150.0);
-const EXPOSURE: Spec = Spec::bipolar("Exposure", 5.0).decimals(2, 0.05);
+    .decimals(0, 50.0)
+    .reveals(Reveals::Nothing);
+const TINT: Spec = Spec::bipolar("Tint", 150.0).reveals(Reveals::Nothing);
+const EXPOSURE: Spec = Spec::bipolar("Exposure", 5.0)
+    .decimals(2, 0.05)
+    .reveals(Reveals::Highlights);
 const CONTRAST: Spec = Spec::bipolar("Contrast", 100.0);
 const HIGHLIGHTS: Spec = Spec::bipolar("Highlights", 100.0);
 const SHADOWS: Spec = Spec::bipolar("Shadows", 100.0);
-const WHITES: Spec = Spec::bipolar("Whites", 100.0);
-const BLACKS: Spec = Spec::bipolar("Blacks", 100.0);
-const TEXTURE: Spec = Spec::bipolar("Texture", 100.0);
-const CLARITY: Spec = Spec::bipolar("Clarity", 100.0);
+const WHITES: Spec = Spec::bipolar("Whites", 100.0).reveals(Reveals::Highlights);
+const BLACKS: Spec = Spec::bipolar("Blacks", 100.0).reveals(Reveals::Shadows);
+const TEXTURE: Spec = Spec::bipolar("Texture", 100.0).reveals(Reveals::Fine);
+const CLARITY: Spec = Spec::bipolar("Clarity", 100.0).reveals(Reveals::Fine);
 const DEHAZE: Spec = Spec::bipolar("Dehaze", 100.0);
 const VIBRANCE: Spec = Spec::bipolar("Vibrance", 100.0);
 const SATURATION: Spec = Spec::bipolar("Saturation", 100.0);
@@ -241,13 +245,17 @@ pub fn show(ui: &mut Ui, edit: &mut PhotoEdit, context: &mut PanelContext<'_>) {
 
     gap(ui);
     tone_heading(ui, context);
-    param(ui, edit, &EXPOSURE, |recipe| &mut recipe.basic.exposure);
+    let zone = histogram_zones::hovered(ui.ctx());
+    let lit = |wanted: Zone| zone == Some(wanted);
+    param_lit(ui, edit, &EXPOSURE, lit(Zone::Exposure), |recipe| &mut recipe.basic.exposure);
     param(ui, edit, &CONTRAST, |recipe| &mut recipe.basic.contrast);
     gap(ui);
-    param(ui, edit, &HIGHLIGHTS, |recipe| &mut recipe.basic.highlights);
-    param(ui, edit, &SHADOWS, |recipe| &mut recipe.basic.shadows);
-    param(ui, edit, &WHITES, |recipe| &mut recipe.basic.whites);
-    param(ui, edit, &BLACKS, |recipe| &mut recipe.basic.blacks);
+    param_lit(ui, edit, &HIGHLIGHTS, lit(Zone::Highlights), |recipe| {
+        &mut recipe.basic.highlights
+    });
+    param_lit(ui, edit, &SHADOWS, lit(Zone::Shadows), |recipe| &mut recipe.basic.shadows);
+    param_lit(ui, edit, &WHITES, lit(Zone::Whites), |recipe| &mut recipe.basic.whites);
+    param_lit(ui, edit, &BLACKS, lit(Zone::Blacks), |recipe| &mut recipe.basic.blacks);
     gap(ui);
     param(ui, edit, &TEXTURE, |recipe| &mut recipe.basic.texture);
     param(ui, edit, &CLARITY, |recipe| &mut recipe.basic.clarity);
@@ -259,6 +267,17 @@ pub fn show(ui: &mut Ui, edit: &mut PhotoEdit, context: &mut PanelContext<'_>) {
     super::param_gradient(ui, edit, &SATURATION, &SATURATION_TRACK, |recipe| {
         &mut recipe.basic.saturation
     });
+}
+
+/// The Basic slider each histogram zone drags.
+pub(crate) fn zone_slider(zone: Zone) -> (&'static Spec, fn(&mut Recipe) -> &mut f32) {
+    match zone {
+        Zone::Blacks => (&BLACKS, |recipe| &mut recipe.basic.blacks),
+        Zone::Shadows => (&SHADOWS, |recipe| &mut recipe.basic.shadows),
+        Zone::Exposure => (&EXPOSURE, |recipe| &mut recipe.basic.exposure),
+        Zone::Highlights => (&HIGHLIGHTS, |recipe| &mut recipe.basic.highlights),
+        Zone::Whites => (&WHITES, |recipe| &mut recipe.basic.whites),
+    }
 }
 
 fn gap(ui: &mut Ui) {

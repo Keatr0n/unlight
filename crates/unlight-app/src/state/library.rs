@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use unlight_catalog::{Filter, Flag, Label, LibraryRow, Page, RAW_EXTENSIONS, Sort, VariantId};
-use unlight_recipe::Orientation;
+use crate::pictures::RowLook;
 
 pub const PAGE_SIZE: u64 = 256;
 /// Loaded pages kept around, which comfortably covers a screen of the smallest thumbnails.
@@ -88,6 +88,8 @@ pub struct Library {
     focus_id: Option<VariantId>,
     anchor: Option<usize>,
     selected: HashSet<VariantId>,
+    /// Where each variant of a select-all came in the view, for the rows that aren't loaded.
+    ranks: HashMap<VariantId, usize>,
     /// A path to select as soon as its row turns up.
     pending_path: Option<PathBuf>,
     /// A position to focus once the rows there have been read again.
@@ -183,11 +185,17 @@ impl Library {
         }
     }
 
-    /// Keeps a loaded row's thumbnail the right way up as its edit changes.
-    pub fn set_turned(&mut self, variant: VariantId, turned: Orientation) {
+    /// Keeps a loaded row's picture and badges right as its edit changes, ahead of the
+    /// catalog, which hears of the edit a moment later.
+    pub fn set_look(&mut self, variant: VariantId, look: RowLook) {
         let row = self.pages.values_mut().flatten().find(|row| row.variant == variant);
-        if let Some(row) = row {
-            row.turned = turned;
+        if let Some(row) = row
+            && (row.turned, row.recipe_hash, row.cropped) != (look.turned, look.recipe_hash, look.cropped)
+        {
+            row.turned = look.turned;
+            row.recipe_hash = look.recipe_hash;
+            row.cropped = look.cropped;
+            row.edited = look.recipe_hash.is_some() || look.cropped || !look.turned.is_normal();
         }
     }
 
@@ -346,10 +354,22 @@ impl Library {
         self.selected.contains(&id)
     }
 
-    /// The selected variants, or the focused one when nothing else is.
+    /// The selected variants in the order the view shows them, or the focused one when nothing
+    /// else is. Exports number their files and stacks pick their cover by this order.
     pub fn selection(&self) -> Vec<VariantId> {
+        let mut places: HashMap<VariantId, usize> = HashMap::new();
+        if self.selected.len() > 1 {
+            for (page, rows) in &self.pages {
+                let start = *page as usize * PAGE_SIZE as usize;
+                let selected = rows.iter().enumerate().filter(|(_, row)| self.selected.contains(&row.variant));
+                places.extend(selected.map(|(position, row)| (row.variant, start + position)));
+            }
+        }
         let mut ids: Vec<VariantId> = self.selected.iter().copied().collect();
-        ids.sort_unstable();
+        ids.sort_by_cached_key(|id| {
+            let place = places.get(id).or_else(|| self.ranks.get(id));
+            (place.copied().unwrap_or(usize::MAX), *id)
+        });
         ids
     }
 
@@ -428,6 +448,7 @@ impl Library {
 
     /// Replaces the selection, for a select-all that went to the catalog.
     pub fn set_selection(&mut self, ids: Vec<VariantId>) {
+        self.ranks = ids.iter().enumerate().map(|(rank, id)| (*id, rank)).collect();
         self.selected = ids.into_iter().collect();
         self.selected.extend(self.focus_id);
     }
@@ -483,6 +504,23 @@ impl Library {
         found
     }
 
+    /// Rows from `from` to `to` steps away from the focus, forwards or backwards.
+    pub fn rows_away(&self, forwards: bool, from: usize, to: usize) -> Vec<&LibraryRow> {
+        let Some(focus) = self.focus else {
+            return Vec::new();
+        };
+        (from..=to)
+            .filter_map(|distance| {
+                let index = if forwards { focus.checked_add(distance) } else { focus.checked_sub(distance) };
+                index.and_then(|index| self.row(index))
+            })
+            .collect()
+    }
+
+    pub fn focus_index(&self) -> Option<usize> {
+        self.focus
+    }
+
     /// Updates loaded rows ahead of the catalog, so a key press shows at once.
     pub fn update_rows(&mut self, ids: &[VariantId], change: impl Fn(&mut LibraryRow)) {
         for row in self.pages.values_mut().flatten() {
@@ -498,6 +536,7 @@ impl Library {
         filter.flag.is_some()
             || filter.rating.is_some()
             || filter.label.is_some()
+            || !filter.labels.is_empty()
             || filter.collection.is_some()
     }
 }
@@ -510,6 +549,7 @@ pub fn next_flag_filter(current: Option<Flag>, clicked: Flag) -> Option<Flag> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use unlight_recipe::Orientation;
     use unlight_catalog::{Fingerprint, PhotoId, PhotoStatus};
 
     pub(crate) fn row(id: i64) -> LibraryRow {
@@ -529,6 +569,9 @@ pub(crate) mod tests {
             label: Label::None,
             copy_name: None,
             edited: false,
+            recipe_hash: None,
+            cropped: false,
+            stack: None,
         }
     }
 
@@ -544,6 +587,19 @@ pub(crate) mod tests {
             library.apply_page(generation, page, rows);
         }
         library
+    }
+
+    #[test]
+    fn the_selection_comes_in_the_order_it_is_shown_whatever_the_ids() {
+        let mut library = Library::new();
+        library.apply_count(library.generation(), 4);
+        library.apply_page(library.generation(), 0, [7, 2, 9, 1].map(row).to_vec());
+        library.set_selection([1, 2, 9].map(VariantId).to_vec());
+        assert_eq!(library.selection(), [7, 2, 9, 1].map(VariantId), "the focused photo is part of it");
+
+        library.set_sort(Sort { descending: !library.sort().descending, ..library.sort() });
+        library.set_selection([9, 1, 7, 2].map(VariantId).to_vec());
+        assert_eq!(library.selection(), [9, 1, 7, 2].map(VariantId), "with no rows loaded, a select-all's own order");
     }
 
     #[test]
@@ -576,6 +632,16 @@ pub(crate) mod tests {
         library.click(3, ClickKind::Toggle);
         library.step(1);
         assert_eq!(library.selection_len(), 1);
+    }
+
+    #[test]
+    fn rows_away_follow_the_direction_and_stop_at_the_ends() {
+        let mut library = loaded(8);
+        library.step(3);
+        let ids = |rows: Vec<&LibraryRow>| rows.iter().map(|row| row.variant.0).collect::<Vec<_>>();
+        assert_eq!(ids(library.rows_away(true, 2, 4)), [5, 6, 7]);
+        assert_eq!(ids(library.rows_away(false, 2, 4)), [1, 0]);
+        assert_eq!(ids(library.rows_away(true, 5, 6)), Vec::<i64>::new());
     }
 
     #[test]

@@ -130,8 +130,8 @@ impl Edges {
 
 /// Moves a rectangle, stopping at the photo's edge.
 pub fn move_rect(start: &CropRect, delta: [f32; 2]) -> CropRect {
-    let dx = delta[0].clamp(-start.left, 1.0 - start.right);
-    let dy = delta[1].clamp(-start.top, 1.0 - start.bottom);
+    let dx = delta[0].min(1.0 - start.right).max(-start.left);
+    let dy = delta[1].min(1.0 - start.bottom).max(-start.top);
     CropRect {
         left: start.left + dx,
         top: start.top + dy,
@@ -144,16 +144,16 @@ pub fn move_rect(start: &CropRect, delta: [f32; 2]) -> CropRect {
 fn drag_free(start: &CropRect, edges: Edges, delta: [f32; 2]) -> CropRect {
     let mut rect = *start;
     if edges.left {
-        rect.left = (start.left + delta[0]).clamp(0.0, start.right - MIN_SIZE);
+        rect.left = (start.left + delta[0]).min(start.right - MIN_SIZE).max(0.0);
     }
     if edges.right {
-        rect.right = (start.right + delta[0]).clamp(start.left + MIN_SIZE, 1.0);
+        rect.right = (start.right + delta[0]).max(start.left + MIN_SIZE).min(1.0);
     }
     if edges.top {
-        rect.top = (start.top + delta[1]).clamp(0.0, start.bottom - MIN_SIZE);
+        rect.top = (start.top + delta[1]).min(start.bottom - MIN_SIZE).max(0.0);
     }
     if edges.bottom {
-        rect.bottom = (start.bottom + delta[1]).clamp(start.top + MIN_SIZE, 1.0);
+        rect.bottom = (start.bottom + delta[1]).max(start.top + MIN_SIZE).min(1.0);
     }
     rect
 }
@@ -467,6 +467,21 @@ mod tests {
     const LEFT_TOP: Edges = Edges::ALL_HANDLES[0];
     const RIGHT: Edges = Edges::ALL_HANDLES[3];
     const RIGHT_BOTTOM: Edges = Edges::ALL_HANDLES[4];
+
+    #[test]
+    fn dragging_a_crop_thinner_than_the_minimum_does_not_panic() {
+        let sliver = CropRect { left: 0.995, top: 0.0, right: 1.0, bottom: 0.005 };
+        for edges in Edges::ALL_HANDLES {
+            for delta in [[-0.3, 0.2], [0.3, -0.2]] {
+                let free = drag_edges(&sliver, edges, delta, None, ASPECT);
+                let locked = drag_edges(&sliver, edges, delta, Some(1.5), ASPECT);
+                assert!(free.left >= 0.0 && free.right <= 1.0, "{free:?}");
+                assert!(locked.left.is_finite() && locked.top.is_finite());
+            }
+        }
+        let moved = move_rect(&sliver, [0.5, -0.5]);
+        assert!(moved.right <= 1.0 && moved.top >= 0.0);
+    }
 
     fn close(a: f32, b: f32) -> bool {
         (a - b).abs() < 1e-3

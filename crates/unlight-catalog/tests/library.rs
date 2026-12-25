@@ -950,3 +950,198 @@ fn a_file_that_is_not_a_database_is_an_error() {
     std::fs::write(&path, vec![0x42; 4096]).unwrap();
     assert!(Catalog::open(&path).is_err());
 }
+
+#[test]
+fn rows_say_which_picture_their_recipe_wants_without_loading_it() {
+    let l = Library::new();
+    let row_of = |id: VariantId| {
+        l.catalog().query(&Filter::default(), Sort::default(), ALL).unwrap().into_iter().find(|row| row.variant == id).unwrap()
+    };
+    assert_eq!((row_of(l.one).recipe_hash, row_of(l.one).cropped), (None, false));
+
+    let mut recipe = Recipe::default();
+    recipe.basic.exposure = 0.5;
+    recipe.crop.left = 0.2;
+    l.catalog().save_recipe(l.one, &recipe, "Exposure").unwrap();
+    let edited = row_of(l.one);
+    assert_eq!(edited.recipe_hash, unlight_catalog::render_hash(&recipe));
+    assert!(edited.recipe_hash.is_some() && edited.cropped);
+    assert_eq!(row_of(l.two).recipe_hash, None);
+
+    recipe.basic.exposure = 0.6;
+    l.catalog().save_recipe(l.one, &recipe, "Exposure").unwrap();
+    assert_ne!(row_of(l.one).recipe_hash, edited.recipe_hash);
+
+    l.catalog().undo(l.one).unwrap();
+    assert_eq!(row_of(l.one).recipe_hash, edited.recipe_hash, "undo goes back to the earlier key");
+    l.catalog().undo(l.one).unwrap();
+    assert_eq!(row_of(l.one).recipe_hash, None);
+}
+
+#[test]
+fn a_virtual_copy_starts_with_its_masters_picture_and_then_has_its_own() {
+    let l = Library::new();
+    let mut recipe = Recipe::default();
+    recipe.basic.exposure = 0.5;
+    l.catalog().save_recipe(l.one, &recipe, "Exposure").unwrap();
+    let copy = l.catalog().create_virtual_copy(l.one).unwrap();
+    let rows = l.catalog().query(&Filter::default(), Sort::default(), ALL).unwrap();
+    let hash = |id: VariantId| rows.iter().find(|row| row.variant == id).unwrap().recipe_hash;
+    assert_eq!(hash(copy), hash(l.one));
+    recipe.basic.exposure = -0.5;
+    l.catalog().save_recipe(copy, &recipe, "Exposure").unwrap();
+    let rows = l.catalog().query(&Filter::default(), Sort::default(), ALL).unwrap();
+    let hash = |id: VariantId| rows.iter().find(|row| row.variant == id).unwrap().recipe_hash;
+    assert_ne!(hash(copy), hash(l.one));
+}
+
+#[test]
+fn an_unreadable_stored_recipe_still_opens_and_stays_recoverable() {
+    let l = Library::new();
+    let mut recipe = Recipe::default();
+    recipe.basic.exposure = 1.0;
+    l.catalog().save_recipe(l.one, &recipe, "Exposure").unwrap();
+    let conn = Connection::open(l.test.dir.path().join("catalog.db")).unwrap();
+    let bad = r#"{"basic":{"exposure":"lots"}}"#;
+    conn.execute("UPDATE variant_recipes SET recipe = ?1", [bad]).unwrap();
+    conn.execute("UPDATE history SET recipe = ?1 WHERE seq = 2", [bad]).unwrap();
+
+    let opened = l.catalog().variant(l.one).unwrap();
+    assert_eq!(opened.recipe, Recipe::default());
+    assert_eq!(opened.unreadable_recipe.as_deref(), Some(bad));
+    assert_eq!(l.catalog().history_recipes(l.one).unwrap().len(), 2);
+
+    let mut next = Recipe::default();
+    next.basic.exposure = 2.0;
+    l.catalog().save_recipe(l.one, &next, "Exposure").unwrap();
+    let kept: Vec<String> = conn
+        .prepare("SELECT recipe FROM history WHERE variant_id = ?1")
+        .unwrap()
+        .query_map([l.one], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(kept.iter().any(|json| json == bad), "{kept:?}");
+    assert_eq!(l.catalog().variant(l.one).unwrap().unreadable_recipe, None);
+}
+
+#[test]
+fn a_recipe_that_is_not_even_json_does_not_take_the_library_list_down() {
+    let l = Library::new();
+    let mut recipe = Recipe::default();
+    recipe.basic.exposure = 1.0;
+    l.catalog().save_recipe(l.one, &recipe, "Exposure").unwrap();
+    let conn = Connection::open(l.test.dir.path().join("catalog.db")).unwrap();
+    conn.execute("UPDATE variant_recipes SET recipe = 'not json'", []).unwrap();
+    let rows = l.catalog().query(&Filter::default(), Sort::default(), ALL).unwrap();
+    assert_eq!(rows.len(), 5);
+    assert!(l.catalog().variant(l.one).unwrap().unreadable_recipe.is_some());
+}
+
+#[test]
+fn an_imported_preset_cannot_push_a_slider_past_its_range() {
+    let json = r#"{"basic":{"exposure":1e9,"contrast":-5000},"detail":{"sharpening":{"radius":1e6}}}"#;
+    let preset: PartialRecipe = serde_json::from_str(json).unwrap();
+    let applied = preset.apply_to(&Recipe::default()).unwrap();
+    assert_eq!(applied.basic.exposure, 5.0);
+    assert_eq!(applied.basic.contrast, -100.0);
+    assert_eq!(applied.detail.sharpening.radius, 3.0);
+}
+
+#[test]
+fn a_photo_is_found_by_path_as_its_master_and_never_as_a_virtual_copy() {
+    let l = Library::new();
+    let copy = l.catalog().create_virtual_copy(l.two).unwrap();
+    let found = l
+        .catalog()
+        .master_at(&l.test.path("trip/IMG_0002.dng"))
+        .unwrap();
+
+    assert_eq!(found, Some(l.two));
+    assert_ne!(found, Some(copy));
+    assert_eq!(
+        l.catalog()
+            .master_at(&l.test.path("trip/missing.dng"))
+            .unwrap(),
+        None
+    );
+}
+
+fn derived_beside(l: &Library, name: &str) -> std::path::PathBuf {
+    let path = l.test.path(&format!("trip/{name}"));
+    raw("Acme", "One", "Wide 24mm", "2024:02:10 12:00:00", 400).write(&path);
+    path
+}
+
+#[test]
+fn a_derived_photo_arrives_with_its_recipe_and_the_sources_ratings_keywords_and_collections() {
+    let l = Library::new();
+    let keyword = l.catalog().create_keyword(None, "night").unwrap();
+    let collection = l.catalog().create_collection("Keepers").unwrap();
+    l.catalog().set_rating(&[l.two], 3).unwrap();
+    l.catalog().set_flag(&[l.two], Flag::Pick).unwrap();
+    l.catalog().set_label(&[l.two], Label::Blue).unwrap();
+    l.catalog().add_keyword(&[l.two], keyword).unwrap();
+    l.catalog().add_to_collection(collection, &[l.two]).unwrap();
+    let mut recipe = Recipe::default();
+    recipe.basic.exposure = 0.5;
+    let path = derived_beside(&l, "IMG_0002-Denoised.dng");
+
+    let made = l
+        .catalog()
+        .add_derived(&path, l.two, &recipe, "Denoise")
+        .unwrap();
+
+    let variant = l.catalog().variant(made).unwrap();
+    assert_eq!(
+        (variant.rating, variant.flag, variant.label),
+        (3, Flag::Pick, Label::Blue)
+    );
+    assert_eq!(variant.recipe.basic.exposure, 0.5);
+    assert_eq!(l.catalog().keywords_of(made).unwrap().len(), 1);
+    assert_eq!(l.catalog().master_at(&path).unwrap(), Some(made));
+    let rows = l
+        .catalog()
+        .query(&Filter::default(), Sort::default(), ALL)
+        .unwrap();
+    assert_eq!(rows.len(), 6, "the other photos were not touched");
+    let conn = Connection::open(l.test.dir.path().join("catalog.db")).unwrap();
+    let imports: Vec<i64> = conn
+        .prepare("SELECT DISTINCT import_id FROM photos")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(imports.len(), 1, "it joins its source's import: {imports:?}");
+    assert!(imports[0] > 0);
+}
+
+#[test]
+fn a_derived_photo_that_cannot_be_read_leaves_nothing_in_the_catalog() {
+    let l = Library::new();
+    let path = l.test.path("trip/broken.dng");
+    std::fs::write(&path, b"not a raw").unwrap();
+
+    let result = l
+        .catalog()
+        .add_derived(&path, l.two, &Recipe::default(), "Denoise");
+
+    assert!(result.is_err());
+    assert_eq!(l.catalog().master_at(&path).unwrap(), None);
+}
+
+#[test]
+fn adding_a_derived_photo_twice_gives_one_photo() {
+    let l = Library::new();
+    let path = derived_beside(&l, "IMG_0002-Denoised.dng");
+    let first = l
+        .catalog()
+        .add_derived(&path, l.two, &Recipe::default(), "Denoise")
+        .unwrap();
+    let second = l
+        .catalog()
+        .add_derived(&path, l.two, &Recipe::default(), "Denoise")
+        .unwrap();
+    assert_eq!(first, second);
+}

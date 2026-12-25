@@ -1,4 +1,4 @@
-use crate::{Catalog, Error, Fingerprint, FolderId, PhotoId, PhotoStatus, Result};
+use crate::{stacks::tidy_stacks, Catalog, Error, Fingerprint, FolderId, PhotoId, PhotoStatus, Result};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::path::{Path, PathBuf};
 
@@ -85,6 +85,23 @@ impl Catalog {
         self.read(|conn| load_photo(conn, id))
     }
 
+    /// Whether a file in `directory` called `name` is one of the catalog's photos.
+    pub fn has_photo_named(&self, directory: &Path, name: &str) -> Result<bool> {
+        let Some(directory) = directory.to_str() else {
+            return Ok(false);
+        };
+        self.read(|conn| {
+            Ok(conn
+                .prepare_cached(
+                    "SELECT 1 FROM photos p JOIN folders f ON f.id = p.folder_id
+                     WHERE f.path = ?1 AND p.file_name = ?2",
+                )?
+                .query_row(params![directory, name], |_| Ok(()))
+                .optional()?
+                .is_some())
+        })
+    }
+
     pub fn folders(&self) -> Result<Vec<Folder>> {
         self.read(|conn| {
             let mut statement = conn.prepare_cached(
@@ -128,6 +145,7 @@ impl Catalog {
             for id in ids {
                 statement.execute([id])?;
             }
+            tidy_stacks(tx)?;
             Ok(())
         })
     }
@@ -137,6 +155,7 @@ impl Catalog {
     pub fn remove_folder(&self, id: FolderId) -> Result<()> {
         self.write(|tx| {
             tx.execute("DELETE FROM folders WHERE id = ?1", [id])?;
+            tidy_stacks(tx)?;
             Ok(())
         })
     }

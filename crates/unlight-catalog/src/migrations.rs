@@ -4,6 +4,7 @@
 
 use crate::{Error, Result};
 use rusqlite::{Connection, TransactionBehavior};
+use std::path::Path;
 
 const V1: &str = "
 CREATE TABLE folders (
@@ -131,10 +132,71 @@ CREATE INDEX sidecars_dirty ON sidecars(dirty) WHERE dirty = 1;
 CREATE INDEX sidecars_conflict ON sidecars(conflict) WHERE conflict = 1;
 ";
 
-const MIGRATIONS: &[&str] = &[V1];
+/// Beside each stored recipe: the key of the picture it renders to, whether it crops, and
+/// which way up it turns the photo, so library rows needn't read recipe JSON. Rows already
+/// there are filled in by `recipe_look::backfill`, which finds them by `cropped = -1`.
+const V_PREVIEWS: &str = "
+ALTER TABLE variant_recipes ADD COLUMN render_hash INTEGER;
+ALTER TABLE variant_recipes ADD COLUMN cropped INTEGER NOT NULL DEFAULT -1;
+ALTER TABLE variant_recipes ADD COLUMN orientation TEXT;
+";
 
-pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
-    apply(conn, MIGRATIONS)
+/// Collection sets and the Quick Collection, stacks, which import a photo arrived in, and
+/// per-catalog settings. `import_id` is 0 for photos that predate the column and -1 while a
+/// scan is still adding them.
+const V_ORGANISE: &str = "
+ALTER TABLE collections ADD COLUMN parent_id INTEGER REFERENCES collections(id) ON DELETE SET NULL;
+ALTER TABLE collections ADD COLUMN is_set INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE collections ADD COLUMN special TEXT;
+CREATE INDEX collections_parent ON collections(parent_id);
+CREATE UNIQUE INDEX collections_special ON collections(special) WHERE special IS NOT NULL;
+
+CREATE TABLE catalog_settings (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+) WITHOUT ROWID;
+
+CREATE TABLE stacks (
+    id         INTEGER PRIMARY KEY,
+    cover_id   INTEGER REFERENCES variants(id) ON DELETE SET NULL,
+    collapsed  INTEGER NOT NULL DEFAULT 1
+);
+ALTER TABLE variants ADD COLUMN stack_id INTEGER REFERENCES stacks(id) ON DELETE SET NULL;
+CREATE INDEX variants_stack ON variants(stack_id) WHERE stack_id IS NOT NULL;
+
+ALTER TABLE photos ADD COLUMN import_id INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX photos_import ON photos(import_id) WHERE import_id > 0;
+";
+
+const MIGRATIONS: &[&str] = &[V1, V_PREVIEWS, V_ORGANISE];
+
+/// Brings the catalog up to date. A file that already holds data is copied to
+/// `<name>.v<old>.bak` first, once, so an upgrade can be undone by hand.
+pub(crate) fn migrate(conn: &mut Connection, path: Option<&Path>) -> Result<()> {
+    if let Some(path) = path {
+        backup_before_upgrade(conn, path, MIGRATIONS.len() as u32)?;
+    }
+    apply(conn, MIGRATIONS)?;
+    crate::recipe_look::backfill(conn)
+}
+
+/// `VACUUM INTO` reads through the WAL, so the copy has every committed change.
+fn backup_before_upgrade(conn: &Connection, path: &Path, latest: u32) -> Result<()> {
+    let version: u32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if version == 0 || version >= latest {
+        return Ok(());
+    }
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".v{version}.bak"));
+    let backup = path.with_file_name(name);
+    if backup.exists() {
+        return Ok(());
+    }
+    let partial = backup.with_extension("bak.partial");
+    let _ = std::fs::remove_file(&partial);
+    conn.execute("VACUUM INTO ?1", [partial.to_string_lossy().as_ref()])?;
+    std::fs::rename(&partial, &backup).map_err(|source| Error::Io { path: backup, source })?;
+    Ok(())
 }
 
 /// Runs one transaction per step, so a failing step leaves the catalog at the last good
@@ -176,7 +238,7 @@ mod tests {
     #[test]
     fn a_new_catalog_reaches_the_latest_version() {
         let mut conn = Connection::open_in_memory().unwrap();
-        migrate(&mut conn).unwrap();
+        migrate(&mut conn, None).unwrap();
         assert_eq!(version(&conn), MIGRATIONS.len() as u32);
         assert!(tables(&conn).contains(&"variants".to_owned()));
     }
@@ -184,9 +246,9 @@ mod tests {
     #[test]
     fn migrating_twice_changes_nothing() {
         let mut conn = Connection::open_in_memory().unwrap();
-        migrate(&mut conn).unwrap();
+        migrate(&mut conn, None).unwrap();
         let before = tables(&conn);
-        migrate(&mut conn).unwrap();
+        migrate(&mut conn, None).unwrap();
         assert_eq!(tables(&conn), before);
     }
 
@@ -213,10 +275,83 @@ mod tests {
     }
 
     #[test]
+    fn a_catalog_from_before_recipe_keys_gets_them_for_the_edits_it_has() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        apply(&mut conn, &[V1]).unwrap();
+        conn.execute_batch(
+            "INSERT INTO folders (id, path) VALUES (1, '/p');
+             INSERT INTO photos (id, folder_id, file_name, size, mtime_ns, fingerprint)
+                 VALUES (1, 1, 'a.dng', 1, 1, x'00'), (2, 1, 'b.dng', 1, 1, x'01'), (3, 1, 'c.dng', 1, 1, x'02');
+             INSERT INTO variants (id, photo_id, edited_at) VALUES (1, 1, 5), (2, 2, 5), (3, 3, NULL);
+             INSERT INTO variant_recipes (variant_id, recipe) VALUES
+                 (1, '{\"basic\":{\"exposure\":1.0},\"crop\":{\"left\":0.25}}'),
+                 (2, '{\"orientation\":\"rotate_cw\"}');",
+        )
+        .unwrap();
+        migrate(&mut conn, None).unwrap();
+        let look = |conn: &Connection, id: i64| -> (Option<i64>, i64, Option<String>) {
+            conn.query_row(
+                "SELECT render_hash, cropped, orientation FROM variant_recipes WHERE variant_id = ?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap()
+        };
+        let (hash, cropped, orientation) = look(&conn, 1);
+        assert!(hash.is_some());
+        assert_eq!((cropped, orientation), (1, None));
+        assert_eq!(look(&conn, 2), (None, 0, Some("rotate_cw".to_owned())));
+        migrate(&mut conn, None).unwrap();
+        assert_eq!(look(&conn, 1).0, hash);
+    }
+
+    #[test]
+    fn upgrading_a_v1_catalog_keeps_its_data_and_leaves_a_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("catalog.sqlite");
+        {
+            let mut conn = Connection::open(&path).unwrap();
+            conn.pragma_update_and_check(None, "journal_mode", "WAL", |_| Ok(())).unwrap();
+            apply(&mut conn, &[V1]).unwrap();
+            conn.execute_batch(
+                "INSERT INTO collections (name, rules) VALUES ('Old', '{\"mode\":\"all\",\"rules\":[]}');
+                 INSERT INTO folders (path) VALUES ('/photos');",
+            )
+            .unwrap();
+            migrate(&mut conn, Some(&path)).unwrap();
+            assert_eq!(version(&conn), MIGRATIONS.len() as u32);
+            let (name, is_set): (String, bool) = conn
+                .query_row("SELECT name, is_set FROM collections", [], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
+                .unwrap();
+            assert_eq!((name.as_str(), is_set), ("Old", false));
+        }
+        let backup = Connection::open(dir.path().join("catalog.sqlite.v1.bak")).unwrap();
+        assert_eq!(version(&backup), 1);
+        let folders: i64 = backup.query_row("SELECT count(*) FROM folders", [], |r| r.get(0)).unwrap();
+        assert_eq!(folders, 1);
+    }
+
+    #[test]
+    fn the_backup_is_made_once_and_never_for_a_new_catalog() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("catalog.sqlite");
+        let mut conn = Connection::open(&path).unwrap();
+        migrate(&mut conn, Some(&path)).unwrap();
+        assert!(!dir.path().join("catalog.sqlite.v0.bak").exists());
+        let backups = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter(|entry| entry.as_ref().unwrap().file_name().to_string_lossy().ends_with(".bak"))
+            .count();
+        assert_eq!(backups, 0);
+    }
+
+    #[test]
     fn a_catalog_from_a_newer_build_is_refused() {
         let mut conn = Connection::open_in_memory().unwrap();
         conn.pragma_update(None, "user_version", 999).unwrap();
-        let error = migrate(&mut conn).unwrap_err();
+        let error = migrate(&mut conn, None).unwrap_err();
         assert!(matches!(error, Error::SchemaTooNew { found: 999, .. }));
     }
 }

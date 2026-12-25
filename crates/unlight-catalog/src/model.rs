@@ -25,7 +25,7 @@ macro_rules! id_types {
     )+};
 }
 
-id_types!(FolderId, PhotoId, VariantId, KeywordId, CollectionId, SnapshotId, PresetId);
+id_types!(FolderId, PhotoId, VariantId, KeywordId, CollectionId, SnapshotId, PresetId, StackId);
 
 /// Maps an enum to the small integer that represents it in the database.
 macro_rules! coded_enum {

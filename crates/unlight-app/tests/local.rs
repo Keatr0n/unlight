@@ -53,13 +53,14 @@ fn click(harness: &mut Harness, at: Pos2, button: PointerButton) {
 fn the_panel_starts_a_mask_of_the_kind_chosen() {
     let mut harness = editing_app();
     open_tool(&mut harness, Action::ToggleTool(Tool::Masks));
-    harness.get_by_label("Linear").click();
+    harness.get_by_label("Linear Gradient").click();
     harness.step();
     harness.step();
     let masks = &recipe(&harness).masks;
     assert_eq!(masks.len(), 1);
     assert!(matches!(masks[0].components[0].shape, MaskShape::Linear { .. }));
-    assert_eq!(edit(&harness).history().current_label(), "Add Mask  Linear");
+    assert_eq!(masks[0].name, "Linear Gradient 1");
+    assert_eq!(edit(&harness).history().current_label(), "Add Mask  Linear Gradient");
 }
 
 #[test]
@@ -69,13 +70,15 @@ fn add_and_subtract_extend_the_selected_mask() {
     harness.get_by_label("Subtract").click();
     harness.step();
     harness.step();
-    harness.get_by_label("Radial").click();
+    harness.get_by_label("Radial Gradient").click();
     harness.step();
     harness.step();
     let masks = &recipe(&harness).masks;
     assert_eq!(masks.len(), 1);
     assert_eq!(masks[0].components.len(), 2);
     assert!(masks[0].components[1].subtract);
+    assert_eq!(edit(&harness).history().current_label(), "Subtract from Mask  Radial Gradient");
+    assert_eq!(harness.state().state.current_component(), Some(1), "the new shape is the one to edit");
 }
 
 #[test]
@@ -204,23 +207,200 @@ fn delete_removes_the_selected_mask() {
     assert_eq!(harness.state().state.current_mask_index(), None);
 }
 
+fn settle_panel(harness: &mut Harness) {
+    harness.step();
+    harness.step();
+}
+
+fn menu(harness: &mut Harness, mask: &str, item: &str) {
+    harness.get_by_label(&format!("{mask} menu")).click();
+    settle_panel(harness);
+    harness.get_by_label(item).click();
+    settle_panel(harness);
+}
+
 #[test]
-fn duplicate_and_invert_work_from_the_panel() {
+fn duplicate_and_invert_work_from_the_mask_menu() {
     let mut harness = editing_app();
     start_mask(&mut harness, MaskKind::Radial);
-    harness.get_by_label("Copy").click();
-    harness.step();
-    harness.step();
+    menu(&mut harness, "Radial Gradient 1", "Duplicate");
     assert_eq!(recipe(&harness).masks.len(), 2);
     assert_eq!(harness.state().state.current_mask_index(), Some(1));
-    harness.get_by_label("Invert").click();
-    harness.step();
-    harness.step();
+    assert_eq!(edit(&harness).history().current_label(), "Duplicate Mask");
+    menu(&mut harness, "Radial Gradient 1 Copy", "Invert");
     let inverted = |index: usize, harness: &Harness| {
         matches!(recipe(harness).masks[index].components[0].shape, MaskShape::Radial { inverted: true, .. })
     };
     assert!(inverted(1, &harness));
     assert!(!inverted(0, &harness));
+    assert_eq!(edit(&harness).history().current_label(), "Invert Mask");
+}
+
+#[test]
+fn duplicate_and_invert_makes_the_opposite_beside_it() {
+    let mut harness = editing_app();
+    start_mask(&mut harness, MaskKind::Radial);
+    menu(&mut harness, "Radial Gradient 1", "Duplicate and Invert");
+    let masks = &recipe(&harness).masks;
+    assert_eq!(masks.len(), 2);
+    assert!(matches!(masks[0].components[0].shape, MaskShape::Radial { inverted: false, .. }));
+    assert!(matches!(masks[1].components[0].shape, MaskShape::Radial { inverted: true, .. }));
+    assert_eq!(edit(&harness).history().current_label(), "Duplicate and Invert Mask");
+}
+
+#[test]
+fn a_mask_moves_down_the_list_and_keeps_its_selection() {
+    let mut harness = editing_app();
+    start_mask(&mut harness, MaskKind::Radial);
+    harness.state_mut().state.add_mask(MaskKind::Linear);
+    harness.state_mut().state.select_mask(0);
+    settle_panel(&mut harness);
+    menu(&mut harness, "Radial Gradient 1", "Move Down");
+    let names: Vec<_> = recipe(&harness).masks.iter().map(|mask| mask.name.clone()).collect();
+    assert_eq!(names, ["Linear Gradient 1", "Radial Gradient 1"]);
+    assert_eq!(harness.state().state.current_mask_index(), Some(1));
+    assert_eq!(edit(&harness).history().current_label(), "Reorder Mask");
+}
+
+#[test]
+fn the_eye_hides_a_mask_without_selecting_it() {
+    let mut harness = editing_app();
+    start_mask(&mut harness, MaskKind::Radial);
+    harness.state_mut().state.add_mask(MaskKind::Linear);
+    settle_panel(&mut harness);
+    harness.get_by_label("Show Radial Gradient 1").click();
+    settle_panel(&mut harness);
+    assert!(!recipe(&harness).masks[0].enabled);
+    assert!(recipe(&harness).masks[1].enabled);
+    assert_eq!(harness.state().state.current_mask_index(), Some(1));
+    assert_eq!(edit(&harness).history().current_label(), "Mask  Off");
+}
+
+#[test]
+fn double_clicking_a_name_renames_the_mask() {
+    let mut harness = editing_app();
+    start_mask(&mut harness, MaskKind::Radial);
+    let name = harness.get_by_label("Radial Gradient 1").rect().center();
+    click(&mut harness, name, PointerButton::Primary);
+    click(&mut harness, name, PointerButton::Primary);
+    settle_panel(&mut harness);
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    harness.event(eframe::egui::Event::Text("Vignette".into()));
+    settle_panel(&mut harness);
+    harness.key_press(Key::Enter);
+    settle_panel(&mut harness);
+    assert_eq!(recipe(&harness).masks[0].name, "Vignette");
+    assert_eq!(edit(&harness).history().current_label(), "Rename Mask  Vignette");
+}
+
+#[test]
+fn a_new_mask_button_replaces_the_menu_once_there_are_masks() {
+    let mut harness = editing_app();
+    open_tool(&mut harness, Action::ToggleTool(Tool::Masks));
+    assert!(harness.query_by_label("Select Subject").is_some() || harness.query_by_label("Brush").is_some());
+    harness.get_by_label("Brush").click();
+    settle_panel(&mut harness);
+    assert!(harness.query_by_label("Brush").is_none(), "the menu folds away after a choice");
+    harness.get_by_label("New Mask").click();
+    settle_panel(&mut harness);
+    assert!(harness.query_by_label("Radial Gradient").is_some());
+    harness.key_press(Key::Escape);
+    settle_panel(&mut harness);
+    assert!(harness.query_by_label("Radial Gradient").is_none(), "Esc closes the menu first");
+    assert_eq!(harness.state().state.tool, Tool::Masks);
+}
+
+#[test]
+fn escape_steps_back_from_component_to_mask_to_tool() {
+    let mut harness = editing_app();
+    start_mask(&mut harness, MaskKind::Radial);
+    assert_eq!(harness.state().state.current_component(), Some(0));
+    for expected in [(Some(0), None, Tool::Masks), (None, None, Tool::Masks)] {
+        harness.key_press(Key::Escape);
+        harness.step();
+        let state = &harness.state().state;
+        assert_eq!((state.current_mask_index().filter(|_| expected.0.is_some()), state.current_component(), state.tool), (expected.0, expected.1, expected.2));
+    }
+    harness.key_press(Key::Escape);
+    harness.step();
+    assert_eq!(harness.state().state.tool, Tool::None);
+    assert_eq!(recipe(&harness).masks.len(), 1, "stepping back keeps the work");
+}
+
+#[test]
+fn delete_takes_the_selected_component_before_the_mask() {
+    let mut harness = editing_app();
+    start_mask(&mut harness, MaskKind::Radial);
+    harness.state_mut().state.add_component(MaskKind::Linear, true);
+    harness.step();
+    harness.key_press(Key::Delete);
+    harness.step();
+    assert_eq!(recipe(&harness).masks[0].components.len(), 1);
+    assert_eq!(edit(&harness).history().current_label(), "Delete Mask Component");
+    harness.key_press(Key::Delete);
+    harness.step();
+    assert!(recipe(&harness).masks.is_empty(), "the last shape takes the mask with it");
+}
+
+#[test]
+fn a_component_row_flips_its_sign_and_deletes_itself() {
+    let mut harness = editing_app();
+    start_mask(&mut harness, MaskKind::Radial);
+    harness.state_mut().state.add_component(MaskKind::Linear, false);
+    settle_panel(&mut harness);
+    harness.get_by_label("Adds to the mask").click();
+    settle_panel(&mut harness);
+    assert!(recipe(&harness).masks[0].components[1].subtract);
+    assert_eq!(edit(&harness).history().current_label(), "Subtract Component");
+    harness.get_by_label("Delete Linear Gradient").click();
+    settle_panel(&mut harness);
+    assert_eq!(recipe(&harness).masks[0].components.len(), 1);
+}
+
+#[test]
+fn hovering_a_mask_shows_it_on_the_photo() {
+    let mut harness = editing_app();
+    start_mask(&mut harness, MaskKind::Radial);
+    harness.state_mut().state.add_mask(MaskKind::Linear);
+    settle_panel(&mut harness);
+    assert_eq!(harness.state().state.overlay_mask(), None);
+    harness.get_by_label("Radial Gradient 1").hover();
+    settle_panel(&mut harness);
+    assert_eq!(harness.state().state.overlay_mask(), Some(0));
+}
+
+#[test]
+fn show_overlay_checkbox_matches_the_o_key() {
+    let mut harness = editing_app();
+    start_mask(&mut harness, MaskKind::Radial);
+    harness.get_by_label("Show Overlay").click();
+    settle_panel(&mut harness);
+    assert_eq!(harness.state().state.overlay_mask(), Some(0));
+    harness.key_press(Key::O);
+    harness.step();
+    assert_eq!(harness.state().state.overlay_mask(), None);
+}
+
+#[test]
+fn each_group_of_adjustments_resets_on_its_own() {
+    let mut harness = editing_app();
+    start_mask(&mut harness, MaskKind::Radial);
+    edit_field_masks(&mut harness);
+    settle_panel(&mut harness);
+    harness.get_by_label("Reset Light").click();
+    settle_panel(&mut harness);
+    let adjustments = recipe(&harness).masks[0].adjustments;
+    assert_eq!(adjustments.exposure, 0.0);
+    assert_eq!(adjustments.saturation, 20.0, "another group is left alone");
+    assert_eq!(edit(&harness).history().current_label(), "Reset Light");
+}
+
+fn edit_field_masks(harness: &mut Harness) {
+    let state = &mut harness.state_mut().state;
+    if let Some(edit) = state.edit_mut() {
+        edit.recipe.masks[0].adjustments.exposure = 1.0;
+        edit.recipe.masks[0].adjustments.saturation = 20.0;
+    }
 }
 
 #[test]
@@ -327,4 +507,18 @@ fn delete_does_nothing_outside_the_tools() {
     harness.key_press(Key::Delete);
     harness.step();
     assert_eq!(recipe(&harness).masks.len(), 1);
+}
+
+#[test]
+fn the_amount_slider_scales_the_mask_in_one_undo_step() {
+    let mut harness = editing_app();
+    start_mask(&mut harness, MaskKind::Radial);
+    assert_eq!(recipe(&harness).masks[0].amount, 1.0);
+    let before = steps(&harness);
+    let track = support::slider_rect(&harness, "Mask Amount");
+    drag(&mut harness, track.center(), track.center() + vec2(track.width() * 0.2, 0.0));
+    let amount = recipe(&harness).masks[0].amount;
+    assert!(amount > 1.0 && amount <= 2.0, "{amount}");
+    assert_eq!(steps(&harness), before + 1);
+    assert!(edit(&harness).history().current_label().starts_with("Mask Amount"));
 }

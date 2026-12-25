@@ -4,6 +4,7 @@ use jpeg_encoder::{ColorType, Encoder};
 use rayon::prelude::*;
 use std::{fmt, io::Cursor};
 use unlight_raw::Preview;
+use unlight_recipe::Orientation;
 use zune_core::{colorspace::ColorSpace, options::DecoderOptions};
 use zune_jpeg::JpegDecoder;
 
@@ -114,6 +115,26 @@ pub(crate) fn apply_orientation(image: RgbaImage, flip: i32) -> RgbaImage {
     RgbaImage { width: width as u32, height: height as u32, pixels }
 }
 
+/// LibRaw's flip code for an orientation.
+fn libraw_flip(orientation: Orientation) -> i32 {
+    match orientation {
+        Orientation::Normal => 0,
+        Orientation::MirrorX => 1,
+        Orientation::MirrorY => 2,
+        Orientation::Rotate180 => 3,
+        Orientation::Transpose => 4,
+        Orientation::RotateCcw => 5,
+        Orientation::RotateCw => 6,
+        Orientation::Transverse => 7,
+    }
+}
+
+/// Turns an image in sensor orientation the way up it's shown: the camera's flip code, then
+/// the recipe's turn on top. Rendered previews are stored this way round.
+pub fn orient(image: RgbaImage, camera_flip: i32, turned: Orientation) -> RgbaImage {
+    apply_orientation(apply_orientation(image, camera_flip), libraw_flip(turned))
+}
+
 pub(crate) fn encode_jpeg(image: &RgbaImage) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     Encoder::new(&mut bytes, CACHE_JPEG_QUALITY)
@@ -143,6 +164,14 @@ mod tests {
 
     fn reds(image: &RgbaImage) -> Vec<u8> {
         image.pixels.as_chunks::<4>().0.iter().map(|pixel| pixel[0]).collect()
+    }
+
+    #[test]
+    fn a_turn_on_top_of_the_camera_flip_is_applied_after_it() {
+        let turned = orient(numbered(), 6, Orientation::Rotate180);
+        let once = apply_orientation(apply_orientation(numbered(), 6), 3);
+        assert_eq!(turned, once);
+        assert_eq!(Orientation::from_libraw(libraw_flip(Orientation::RotateCcw)), Orientation::RotateCcw);
     }
 
     #[test]

@@ -11,7 +11,7 @@ use crate::{
         sections::Section,
     },
     ui::{
-        local_panels,
+        histogram_zones, local_panels,
         panels::{PanelContext, PanelRequest, labelled_row, show_section},
         proof_panel,
         theme,
@@ -291,6 +291,10 @@ fn sections(
         picking_white_balance: picking,
         lens_status: lens_status(live),
         draw_guides: false,
+        orientation: live.map_or_else(Default::default, |photo| {
+            let turned = state.edit().map_or_else(Default::default, |edit| edit.recipe.orientation);
+            photo.orientation.then(turned)
+        }),
         profiles: live.map(|photo| photo.session.profile_choices()).unwrap_or_default(),
         request: None,
     };
@@ -323,6 +327,7 @@ fn sections(
         Some(PanelRequest::AutoTone) => state.apply(Action::AutoTone),
         Some(PanelRequest::RescanProfiles) => state.effects.push(Effect::RescanProfiles),
         Some(PanelRequest::OpenProfileFolder) => state.effects.push(Effect::OpenProfileFolder),
+        Some(PanelRequest::Denoise) => state.apply(Action::Denoise),
         None => {}
     }
 }
@@ -357,7 +362,8 @@ pub fn show(ui: &mut Ui, state: &mut AppState, input: RightPanelInput<'_>) {
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                 let clipping = tip("clipping", Action::ToggleClipping);
-                if histogram::show(ui, histogram, state.clipping, &clipping) {
+                let editable = live.is_some() && state.edit().is_some();
+                if histogram_zones::show(ui, state, histogram, &clipping, editable) {
                     state.apply(Action::ToggleClipping);
                 }
                 let parts = state.photo.as_ref().map(exposure_summary).unwrap_or_default();
@@ -372,8 +378,6 @@ pub fn show(ui: &mut Ui, state: &mut AppState, input: RightPanelInput<'_>) {
             })
             .show(ui, |ui| tool_strip(ui, state));
         divider(ui);
-        tool_panel(ui, state, live);
-        proof_panel::show(ui, state);
 
         Panel::bottom("right footer")
             .exact_size(theme::ROW_HEIGHT + 16.0)
@@ -397,6 +401,8 @@ pub fn show(ui: &mut Ui, state: &mut AppState, input: RightPanelInput<'_>) {
                 if inactive {
                     ui.disable();
                 }
+                tool_panel(ui, state, live);
+                proof_panel::show(ui, state);
                 sections(ui, state, histogram, live, picking_white_balance);
             });
     });

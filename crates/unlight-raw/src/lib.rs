@@ -311,16 +311,19 @@ fn read_black(data: &sys::libraw_data_t, cfa: &Cfa) -> [[f32; 6]; 6] {
     black
 }
 
-/// Finds the level where the sensor saturated, which shows up as a spike at the top of the
-/// histogram. Scans no lower than `floor` so the main body of the image can't match.
-fn find_clip_spike(samples: &[u16], floor: usize) -> Option<u16> {
-    let histogram = samples
-        .par_chunks(1 << 16)
+/// How many samples sit at each of the 65536 levels. Chunks are a million samples so that each
+/// worker fills one table of 32-bit counters, which stay in cache, rather than one per 64k.
+fn level_counts(samples: &[u16]) -> Vec<u64> {
+    const CHUNK: usize = 1 << 20;
+    samples
+        .par_chunks(CHUNK)
         .fold(
             || vec![0u64; 1 << 16],
-            |mut bins, chunk| {
-                chunk.iter().for_each(|&sample| bins[sample as usize] += 1);
-                bins
+            |mut totals, chunk| {
+                let mut bins = vec![0u32; 1 << 16];
+                chunk.iter().for_each(|&sample| bins[usize::from(sample)] += 1);
+                totals.iter_mut().zip(&bins).for_each(|(total, &count)| *total += u64::from(count));
+                totals
             },
         )
         .reduce(
@@ -329,7 +332,13 @@ fn find_clip_spike(samples: &[u16], floor: usize) -> Option<u16> {
                 totals.iter_mut().zip(bins).for_each(|(total, count)| *total += count);
                 totals
             },
-        );
+        )
+}
+
+/// Finds the level where the sensor saturated, which shows up as a spike at the top of the
+/// histogram. Scans no lower than `floor` so the main body of the image can't match.
+fn find_clip_spike(samples: &[u16], floor: usize) -> Option<u16> {
+    let histogram = level_counts(samples);
 
     let least = CLIP_SPIKE_MIN_SAMPLES.max(samples.len() as u64 / CLIP_SPIKE_MIN_SHARE);
     let start = floor.max(CLIP_SPIKE_WINDOW + CLIP_SPIKE_GAP);
@@ -439,21 +448,29 @@ fn read_opcodes(data: &sys::libraw_data_t) -> Opcodes {
     Opcodes { list1, list2, list3 }
 }
 
-fn copy_visible(data: &sys::libraw_data_t) -> Vec<u16> {
+fn copy_visible(data: &sys::libraw_data_t, camera: &str) -> Result<Vec<u16>> {
     let sizes = &data.sizes;
     let (width, height) = (sizes.width as usize, sizes.height as usize);
     let pitch = sizes.raw_pitch as usize / 2;
     let (top, left) = (sizes.top_margin as usize, sizes.left_margin as usize);
+    let raw_rows = sizes.raw_height as usize;
+    let fits = width > 0 && height > 0 && left + width <= pitch && top + height <= raw_rows;
+    if !fits || data.rawdata.raw_image.is_null() {
+        return Err(Error::UnsupportedLayout {
+            camera: camera.into(),
+            detail: format!("the visible area {width}×{height} doesn't fit the {pitch}×{raw_rows} the file decoded to"),
+        });
+    }
     let visible = (top + height - 1) * pitch + left + width;
-    // SAFETY: LibRaw guarantees raw_height rows of raw_pitch bytes, and the visible area
-    // lies inside them. The caller has checked raw_image is non-null.
+    // SAFETY: LibRaw guarantees raw_height rows of raw_pitch bytes, and the visible area has
+    // just been checked to lie inside them. The raw image is non-null, checked above.
     let raw = unsafe { std::slice::from_raw_parts(data.rawdata.raw_image, visible) };
     let mut samples = vec![0u16; width * height];
     samples.par_chunks_mut(width).enumerate().for_each(|(row, out)| {
         let start = (top + row) * pitch + left;
         out.copy_from_slice(&raw[start..start + width]);
     });
-    samples
+    Ok(samples)
 }
 
 /// Only these makes store corrections we can read, so nothing else pays to re-read the file.
@@ -488,13 +505,18 @@ pub fn load(path: &Path) -> Result<RawImage> {
     let handle = Handle::open(path)?;
     let mut meta = metadata(handle.data(), path);
     let camera = meta.camera();
-    let embedded = read_embedded(path, &meta.make);
+
+    // The embedded corrections come from reading the whole file again, which costs as much
+    // as a tenth of the decode, so it runs beside the decode instead of before it.
+    let (unpacked, embedded) = std::thread::scope(|scope| {
+        let embedded = scope.spawn(|| read_embedded(path, &meta.make));
+        // SAFETY: the handle holds an opened file, and nothing else touches it meanwhile.
+        let unpacked = check("libraw_unpack", unsafe { sys::libraw_unpack(handle.0) });
+        (unpacked, embedded.join().unwrap_or_default())
+    });
     if let (true, Some(name)) = (meta.lens.is_empty(), embedded.lens_name) {
         meta.lens = name;
     }
-
-    // SAFETY: the handle holds an opened file.
-    let unpacked = check("libraw_unpack", unsafe { sys::libraw_unpack(handle.0) });
     match unpacked {
         Err(Error::LibRaw { message, .. }) if message.to_lowercase().contains("unsupported") => {
             return Err(Error::UnsupportedCompression { camera });
@@ -510,7 +532,7 @@ pub fn load(path: &Path) -> Result<RawImage> {
         });
     }
     let cfa = read_cfa(data, &camera)?;
-    let samples = copy_visible(data);
+    let samples = copy_visible(data, &camera)?;
     let black = read_black(data, &cfa);
     let white = read_white(data, &samples, &black);
     Ok(RawImage {
@@ -627,6 +649,15 @@ mod tests {
     }
 
     #[test]
+    fn level_counts_match_a_plain_count() {
+        let samples: Vec<u16> = (0..3_000_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u16).collect();
+        let mut expected = vec![0u64; 1 << 16];
+        samples.iter().for_each(|&sample| expected[usize::from(sample)] += 1);
+        assert_eq!(level_counts(&samples), expected);
+        assert_eq!(level_counts(&[]), vec![0u64; 1 << 16]);
+    }
+
+    #[test]
     fn clip_spike_ignores_a_few_hot_pixels() {
         let samples = samples_with(&[(16383, 13), (9000, 100_000)]);
         assert_eq!(find_clip_spike(&samples, 10_000), None);
@@ -711,5 +742,32 @@ mod tests {
     fn metadata_of_a_missing_file_is_an_error() {
         let error = read_metadata(Path::new("/nonexistent/file.ARW")).unwrap_err();
         assert!(matches!(error, Error::LibRaw { .. }));
+    }
+
+    /// LibRaw's data is plain old data, so all zeros is a valid, empty one.
+    fn blank() -> Box<sys::libraw_data_t> {
+        // SAFETY: every field is an integer, a float, a byte array or a null pointer when zero.
+        unsafe { Box::<sys::libraw_data_t>::new_zeroed().assume_init() }
+    }
+
+    #[test]
+    fn a_decode_with_no_visible_area_is_an_error_not_a_wild_slice() {
+        let mut data = blank();
+        let mosaic = [7u16; 64];
+        data.rawdata.raw_image = mosaic.as_ptr() as *mut u16;
+        data.sizes.raw_pitch = 16;
+        data.sizes.raw_height = 8;
+        assert!(matches!(copy_visible(&data, "test"), Err(Error::UnsupportedLayout { .. })));
+        data.sizes.width = 8;
+        data.sizes.height = 8;
+        assert_eq!(copy_visible(&data, "test").unwrap().len(), 64);
+        data.sizes.top_margin = 2;
+        assert!(matches!(copy_visible(&data, "test"), Err(Error::UnsupportedLayout { .. })));
+        data.sizes.top_margin = 0;
+        data.sizes.left_margin = 1;
+        assert!(matches!(copy_visible(&data, "test"), Err(Error::UnsupportedLayout { .. })));
+        data.rawdata.raw_image = std::ptr::null_mut();
+        data.sizes.left_margin = 0;
+        assert!(matches!(copy_visible(&data, "test"), Err(Error::UnsupportedLayout { .. })));
     }
 }

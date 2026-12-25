@@ -2,13 +2,14 @@
 
 use crate::{
     action::{Action, TURNS, tip},
+    export_prefs::ExportPrefs,
     state::{
         AppState, Dialog, Module,
         library::title,
         transfer::{ImportPhase, describe_progress},
     },
     ui::{
-        theme,
+        export_status, theme,
         widgets::{controls::icon_button, icons::Icon},
     },
 };
@@ -60,10 +61,11 @@ fn background_work(ui: &mut Ui, state: &mut AppState) {
             state.dialog = Some(Dialog::Import);
         }
     }
-    if let Some(run) = state.export_run.as_ref().filter(|run| !run.finished) {
-        let text = format!("Exporting {} of {}", run.done + 1, run.total);
+    export_status::chip(ui, state);
+    if let Some(run) = state.denoise_run.as_ref().filter(|run| run.is_running()) {
+        let text = run.summary();
         if work_chip(ui, &text).clicked() {
-            state.dialog = Some(Dialog::Export);
+            state.dialog = Some(Dialog::Denoise);
         }
     }
     if let Some(run) = state.merge_run.as_ref().filter(|run| run.is_running()) {
@@ -81,6 +83,22 @@ fn photo_menu(ui: &mut Ui, state: &mut AppState) {
         ui.add_enabled_ui(enabled, |ui| {
             ui.menu_button("Photo Merge", |ui| merge_items(ui, state));
         });
+        ui.add_enabled_ui(state.can_denoise(), |ui| {
+            if ui
+                .button(tip(&denoise_label(state), Action::Denoise))
+                .clicked()
+            {
+                state.apply(Action::Denoise);
+                ui.close();
+            }
+        });
+        ui.separator();
+        let rejected = state.lists.catalog_counts.rejected > 0;
+        let label = "Delete Rejected Photos…";
+        if ui.add_enabled(rejected, egui::Button::new(label)).clicked() {
+            state.ask_to_remove_rejected();
+            ui.close();
+        }
         ui.add_enabled_ui(state.library.selection_len() > 0, |ui| {
             if let Some(turn) = turn_items(ui) {
                 state.apply(Action::Turn(turn));
@@ -93,6 +111,62 @@ fn photo_menu(ui: &mut Ui, state: &mut AppState) {
         });
     });
     response.response.on_hover_text("Select two or more photos to merge them");
+}
+
+fn help_menu(ui: &mut Ui, state: &mut AppState) {
+    ui.menu_button("Help", |ui| {
+        if ui.button(tip("Keyboard Shortcuts", Action::ShowShortcuts)).clicked() {
+            state.apply(Action::ShowShortcuts);
+            ui.close();
+        }
+    });
+}
+
+/// Export, Export with Previous and a submenu of presets, for any menu that acts on the
+/// selection.
+pub(crate) fn export_items(ui: &mut Ui, prefs: &ExportPrefs) -> Option<Action> {
+    let mut chosen = None;
+    for (label, action) in [("Export…", Action::OpenExport), ("Export with Previous", Action::ExportWithPrevious)] {
+        if ui.button(tip(label, action)).clicked() {
+            chosen = Some(action);
+            ui.close();
+        }
+    }
+    ui.menu_button("Export with Preset", |ui| {
+        for (index, preset) in prefs.presets().iter().enumerate() {
+            if ui.button(&preset.name).clicked() {
+                chosen = Some(Action::ExportPreset(index));
+                ui.close();
+            }
+        }
+    });
+    chosen
+}
+
+/// The File menu: getting photos in and out.
+fn file_menu(ui: &mut Ui, state: &mut AppState) {
+    let mut chosen = None;
+    ui.menu_button("File", |ui| {
+        if ui.button(tip("Import Photos…", Action::OpenImport)).clicked() {
+            chosen = Some(Action::OpenImport);
+            ui.close();
+        }
+        ui.separator();
+        ui.add_enabled_ui(state.library.selection_len() > 0, |ui| {
+            chosen = export_items(ui, &state.export_prefs).or(chosen);
+        });
+    });
+    if let Some(action) = chosen {
+        state.apply(action);
+    }
+}
+
+/// "Denoise…", or "Denoise 5 Photos…" for a selection.
+pub(crate) fn denoise_label(state: &AppState) -> String {
+    match state.library.selection_len() {
+        0 | 1 => "Denoise…".to_owned(),
+        count => format!("Denoise {count} Photos…"),
+    }
 }
 
 /// Rotate and flip, for any menu that acts on the selection.
@@ -151,7 +225,10 @@ pub fn show(ui: &mut Ui, state: &mut AppState) {
                     state.apply(Action::OpenImport);
                 }
                 ui.add_space(theme::GRID * 2.0);
+                file_menu(ui, state);
                 photo_menu(ui, state);
+                ui.add_space(theme::GRID);
+                help_menu(ui, state);
                 ui.add_space(theme::GRID * 3.0);
                 if let Some(summary) = photo_summary(state) {
                     ui.label(egui::RichText::new(summary).color(theme::TEXT_DIM));

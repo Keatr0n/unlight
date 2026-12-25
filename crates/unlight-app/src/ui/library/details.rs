@@ -19,10 +19,11 @@ use eframe::egui::{
     text::{LayoutJob, TextWrapping},
     vec2,
 };
-use unlight_catalog::{Label, PhotoId, PhotoStatus};
+use unlight_catalog::{Keyword, KeywordId, Label, PhotoId, PhotoStatus};
 
 const LABEL_COLUMN: f32 = 84.0;
 const STAR_SPACING: f32 = 16.0;
+const SUGGESTION_LIMIT: usize = 6;
 
 /// Splits what was typed into keywords.
 fn parse_keywords(text: &str) -> Vec<String> {
@@ -31,6 +32,31 @@ fn parse_keywords(text: &str) -> Vec<String> {
         .filter(|word| !word.is_empty())
         .map(str::to_owned)
         .collect()
+}
+
+/// The keyword being typed is the part after the last comma.
+fn current_word(text: &str) -> &str {
+    text.rsplit(',').next().unwrap_or("").trim()
+}
+
+/// Existing keywords that start with what's been typed, or the most used ones when nothing
+/// has been. Those already on the selection are left out.
+fn suggestions<'a>(state: &'a AppState, word: &str) -> Vec<&'a Keyword> {
+    let word = word.to_lowercase();
+    let mut found: Vec<&Keyword> = state
+        .lists
+        .keywords
+        .iter()
+        .filter(|keyword| !state.keywords.iter().any(|on| on.id == keyword.id && state.keyword_coverage.get(&on.id).is_none_or(|n| *n >= state.library.selection_len())))
+        .filter(|keyword| word.is_empty() || keyword.name.to_lowercase().contains(&word))
+        .collect();
+    let uses = |keyword: &&Keyword| state.lists.keyword_counts.get(&keyword.id).copied().unwrap_or(0);
+    found.sort_by_key(|keyword| {
+        let starts = !word.is_empty() && keyword.name.to_lowercase().starts_with(&word);
+        (!starts, std::cmp::Reverse(uses(keyword)))
+    });
+    found.truncate(SUGGESTION_LIMIT);
+    found
 }
 
 fn keyword_entry(ui: &mut Ui, state: &mut AppState) {
@@ -49,23 +75,70 @@ fn keyword_entry(ui: &mut Ui, state: &mut AppState) {
             state.keyword_entry.clear();
         }
     }
+    let word = current_word(&state.keyword_entry).to_owned();
+    let chosen = if response.has_focus() || !word.is_empty() { suggestion_chips(ui, state, &word) } else { None };
+    if let Some(keyword) = chosen {
+        state.writes.push(Write::TagWithKeyword { variants: state.library.selection(), keyword });
+        let kept = state.keyword_entry.rfind(',').map_or(0, |at| at + 1);
+        state.keyword_entry.truncate(kept);
+        response.request_focus();
+    }
+}
+
+fn suggestion_chips(ui: &mut Ui, state: &AppState, word: &str) -> Option<KeywordId> {
+    let found = suggestions(state, word);
+    if found.is_empty() {
+        return None;
+    }
+    ui.add_space(theme::GRID);
+    let mut chosen = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(theme::GRID, theme::GRID);
+        for keyword in found {
+            let text = egui::RichText::new(&keyword.name).font(theme::small()).color(theme::TEXT_FAINT);
+            if ui.add(egui::Button::new(text).frame(false)).on_hover_text("Add to the selection").clicked() {
+                chosen = Some(keyword.id);
+            }
+        }
+    });
+    chosen
 }
 
 fn keywords_section(ui: &mut Ui, state: &mut AppState) {
     keyword_entry(ui, state);
     ui.add_space(theme::GRID);
     let mut remove = None;
+    let mut add_to_all = None;
+    let selected = state.library.selection_len();
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(theme::GRID, theme::GRID);
         for keyword in &state.keywords {
-            let chip = egui::Button::new(egui::RichText::new(&keyword.name).font(theme::small()));
-            if ui.add(chip).on_hover_text("Click to remove").clicked() {
-                remove = Some(keyword.id);
+            let on = state.keyword_coverage.get(&keyword.id).copied().unwrap_or(selected);
+            let partial = on < selected;
+            let color = if partial { theme::TEXT_FAINT } else { theme::TEXT };
+            let label = if partial { format!("{}  {on}/{selected}", keyword.name) } else { keyword.name.clone() };
+            let chip = egui::Button::new(egui::RichText::new(label).font(theme::small()).color(color));
+            let chip = if partial { chip.fill(theme::PANEL_DEEP) } else { chip };
+            let hint = if partial { "On some of the selected photos. Click to add it to all." } else { "Click to remove" };
+            let response = ui.add(chip).on_hover_text(hint);
+            if response.clicked() {
+                if partial { add_to_all = Some(keyword.id) } else { remove = Some(keyword.id) }
+            }
+            if partial {
+                response.context_menu(|ui| {
+                    if ui.button("Remove from Selected").clicked() {
+                        remove = Some(keyword.id);
+                        ui.close();
+                    }
+                });
             }
         }
     });
     if state.keywords.is_empty() {
         note(ui, "No keywords on this photo.");
+    }
+    if let Some(keyword) = add_to_all {
+        state.writes.push(Write::TagWithKeyword { variants: state.library.selection(), keyword });
     }
     if let Some(keyword) = remove {
         state.writes.push(Write::RemoveKeyword {
@@ -266,6 +339,13 @@ pub fn show(ui: &mut Ui, state: &mut AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_word_being_typed_follows_the_last_comma() {
+        assert_eq!(current_word("cats, do"), "do");
+        assert_eq!(current_word("cats,"), "");
+        assert_eq!(current_word("sea"), "sea");
+    }
 
     #[test]
     fn keywords_split_on_commas_and_ignore_blanks() {

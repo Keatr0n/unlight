@@ -5,9 +5,10 @@ use crate::{
     auto_tone::{self, AutoTone, ToneModel, ToneStats},
     curves,
     denoise::{self, DenoiseJob, NoiseFilter},
-    error::Result,
+    error::{EngineError, Result},
     full_image::{FullImage, REGION_TILE},
     geometry::Geometry,
+    gpu::GpuContext,
     guides::Guides,
     heal_search::{Claimed, Patchwork, SEARCH_RADII},
     local::{self, LocalNoise},
@@ -23,6 +24,7 @@ use crate::{
     timing::GpuProfiler,
     tools::{self, ImageStats},
 };
+use std::sync::{Arc, Mutex, PoisonError};
 use unlight_color::{PhotoColor, ProfileChoices, ProfileLibrary, matrix::apply};
 use unlight_raw::RawImage;
 use unlight_lens::{LensError, LensProfile};
@@ -86,8 +88,16 @@ enum Region {
     Ready,
 }
 
+/// Past this many unwaited renders the next submit waits, whatever the caller does.
+const MAX_QUEUED_RENDERS: u32 = 4;
+
 pub struct Session {
     pub engine: Engine,
+    /// The last render that was submitted without waiting, so the next one can make sure it
+    /// has finished and the queue never holds more than one frame of ours.
+    in_flight: Option<wgpu::SubmissionIndex>,
+    /// Renders queued since the last wait, for callers that never mark a frame.
+    queued: u32,
     /// Shows the sharpening mask in place of the photo, as holding Alt on Masking does.
     pub show_sharpen_mask: bool,
     pub source: SourceImage,
@@ -149,6 +159,11 @@ fn scene_extent(view_size: [u32; 2], region: [f32; 4]) -> [f32; 2] {
 }
 
 impl Session {
+    /// Gives the engine back, so its pipelines can serve the next photo.
+    pub fn into_engine(self) -> Engine {
+        self.engine
+    }
+
     pub fn open(engine: Engine, raw: &RawImage, recipe: &Recipe) -> Result<Self> {
         let schedule = SchedulerConfig::BACKGROUND;
         let mut source = engine.load(raw, schedule)?;
@@ -187,6 +202,8 @@ impl Session {
         let lut_view = lut_texture.create_view(&Default::default());
 
         Ok(Self {
+            in_flight: None,
+            queued: 0,
             noise: engine.create_noise_filter(&preview),
             cleaner: None,
             repairs: Repairs::default(),
@@ -560,7 +577,13 @@ impl Session {
         target: &ViewTarget,
         profiler: Option<&mut GpuProfiler>,
     ) -> Result<()> {
-        self.render_budgeted(recipe, request, target, profiler, usize::MAX).map(|_| ())
+        self.render_budgeted(recipe, request, target, profiler, usize::MAX, true).map(|_| ())
+    }
+
+    /// Like `render`, but returns once the work is queued rather than done. Anything
+    /// submitted afterwards, including egui drawing the target, runs after it.
+    pub fn render_queued(&mut self, recipe: &Recipe, request: &ViewRequest, target: &ViewTarget) -> Result<()> {
+        self.render_budgeted(recipe, request, target, None, usize::MAX, false).map(|_| ())
     }
 
     /// Like `render`, but demosaics at most `tile_budget` full-resolution tiles, so zooming
@@ -573,7 +596,7 @@ impl Session {
         target: &ViewTarget,
         tile_budget: usize,
     ) -> Result<bool> {
-        self.render_budgeted(recipe, request, target, None, tile_budget)
+        self.render_budgeted(recipe, request, target, None, tile_budget, false)
     }
 
     fn render_budgeted(
@@ -583,6 +606,7 @@ impl Session {
         target: &ViewTarget,
         mut profiler: Option<&mut GpuProfiler>,
         tile_budget: usize,
+        wait: bool,
     ) -> Result<bool> {
         let overlay = request.mask_overlay.filter(|index| *index < recipe.masks.len());
         self.sync_with_overlay(recipe, overlay)?;
@@ -697,8 +721,35 @@ impl Session {
         if let Some(profiler) = profiler.as_deref() {
             profiler.resolve(&mut encoder);
         }
-        self.engine.submit_and_wait(encoder)?;
+        if wait {
+            self.engine.submit_and_wait(encoder)?;
+        } else {
+            self.in_flight = Some(self.engine.submit(encoder));
+            self.queued += 1;
+            self.engine.ctx.check()?;
+            if self.queued >= MAX_QUEUED_RENDERS {
+                self.finish_in_flight()?;
+            }
+        }
         Ok(region == Region::Ready || !needs_full)
+    }
+
+    /// Call once at the start of a frame: waits for what the previous frame queued, so the
+    /// renders within one frame (main pane, before pane, histogram) overlap with each other
+    /// and the CPU, and the queue still never holds more than a frame of ours.
+    pub fn begin_frame(&mut self) -> Result<()> {
+        self.finish_in_flight()
+    }
+
+    /// Waits for the frame submitted without waiting, which is nearly always long done by the
+    /// time the next one is built. This is what keeps a slow GPU from piling frames up, and
+    /// what notices a device that was lost while nobody was waiting.
+    fn finish_in_flight(&mut self) -> Result<()> {
+        self.queued = 0;
+        let Some(index) = self.in_flight.take() else {
+            return Ok(());
+        };
+        self.engine.ctx.wait_for(index)
     }
 
     /// Denoises a whole demosaiced image. Returns `None` if there's nothing to do for this
@@ -848,6 +899,14 @@ impl Session {
 
     /// 256 bins for each of red, green and blue, in that order.
     pub fn histogram(&self, target: &ViewTarget) -> Result<Vec<u32>> {
+        let pending = self.histogram_queued(target)?;
+        self.engine.ctx.wait()?;
+        pending.poll(&self.engine.ctx)?.ok_or_else(|| EngineError::Gpu("histogram never finished".into()))
+    }
+
+    /// Starts counting `target` without waiting for the GPU. Ask the result whether it has
+    /// finished with `poll`, once a frame, so the UI never stalls on it.
+    pub fn histogram_queued(&self, target: &ViewTarget) -> Result<PendingHistogram> {
         let engine = &self.engine;
         let device = &engine.ctx.device;
         let size = 768 * 4;
@@ -874,8 +933,35 @@ impl Session {
         let dimensions = [target.width, target.height];
         engine.dispatch(&mut encoder, &engine.pipelines.histogram, &group, dimensions, "histogram", None);
         encoder.copy_buffer_to_buffer(&bins, 0, &readback, 0, size);
-        engine.submit_and_wait(encoder)?;
-        let bytes = engine.map_read(&readback)?;
-        Ok(bytemuck::cast_slice(&bytes).to_vec())
+        engine.submit(encoder);
+        let mapped = Arc::new(Mutex::new(None));
+        let done = mapped.clone();
+        readback.slice(..).map_async(wgpu::MapMode::Read, move |result| {
+            *done.lock().unwrap_or_else(PoisonError::into_inner) = Some(result);
+        });
+        engine.ctx.check()?;
+        Ok(PendingHistogram { readback, mapped })
+    }
+}
+
+/// A histogram the GPU is still counting.
+pub struct PendingHistogram {
+    readback: wgpu::Buffer,
+    mapped: Arc<Mutex<Option<std::result::Result<(), wgpu::BufferAsyncError>>>>,
+}
+
+impl PendingHistogram {
+    /// The bins if the GPU has finished, `None` if it hasn't.
+    pub fn poll(&self, ctx: &GpuContext) -> Result<Option<Vec<u32>>> {
+        let _ = ctx.device.poll(wgpu::PollType::Poll);
+        ctx.check()?;
+        let Some(result) = self.mapped.lock().unwrap_or_else(PoisonError::into_inner).take() else {
+            return Ok(None);
+        };
+        result.map_err(|error| EngineError::Gpu(error.to_string()))?;
+        let view = self.readback.slice(..).get_mapped_range();
+        let bins = bytemuck::cast_slice(&view.map_err(|error| EngineError::Gpu(error.to_string()))?).to_vec();
+        self.readback.unmap();
+        Ok(Some(bins))
     }
 }

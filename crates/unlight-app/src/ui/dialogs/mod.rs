@@ -1,11 +1,16 @@
 //! Modal dialogs, and the bits they share.
 
+#[cfg(feature = "ai")]
+mod denoise;
 mod export;
+mod export_controls;
+mod export_sections;
 mod import;
 mod merge;
 mod presets;
 mod remove;
 mod settings;
+mod shortcuts;
 mod smart_collection;
 
 use crate::{
@@ -102,12 +107,21 @@ pub fn show(ui: &mut Ui, state: &mut AppState) {
             Dialog::SavePreset { name, group } => presets::save_preset(ui, state, name, group),
             Dialog::ApplyPresetPart(preset) => presets::apply_part(ui, state, preset),
             Dialog::NewCollection { name } => presets::new_collection(ui, state, name),
+            Dialog::NewSet { name, parent } => presets::new_set(ui, state, name, parent),
             Dialog::SmartCollection => smart_collection::show(ui, state),
             Dialog::Import => import::show(ui, state),
             Dialog::Export => export::show(ui, state),
             Dialog::PhotoMerge => merge::show(ui, state),
+            #[cfg(feature = "ai")]
+            Dialog::Denoise => denoise::show(ui, state),
+            #[cfg(not(feature = "ai"))]
+            Dialog::Denoise => {}
             Dialog::RemovePhotos { variants } => remove::photos(ui, state, variants),
+            Dialog::RemoveRejected { trash, variants, hidden, source } => {
+                remove::rejected(ui, state, trash, variants, hidden, &source);
+            }
             Dialog::RemoveFolder { folder, name } => remove::folder(ui, state, folder, &name),
+            Dialog::Shortcuts => shortcuts::show(ui, state),
         }
     });
     if response.should_close() && state.dialog.is_some() {

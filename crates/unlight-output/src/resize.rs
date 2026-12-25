@@ -103,6 +103,11 @@ fn stretch(source: [f64; 2], target: [f64; 2], allow_upscale: bool) -> Plan {
     }
 }
 
+/// The size an image of this size ends up at, for showing before anything is rendered.
+pub fn output_size(width: u32, height: u32, settings: &ResizeSettings) -> (u32, u32) {
+    plan(width, height, settings).map_or((width, height), |plan| (plan.width, plan.height))
+}
+
 /// The size to resize to, or `None` when the image can stay as it is.
 pub(crate) fn plan(width: u32, height: u32, settings: &ResizeSettings) -> Option<Plan> {
     let source = [f64::from(width), f64::from(height)];
@@ -209,6 +214,16 @@ pub(crate) fn resize(image: &Image<'_>, plan: &Plan) -> Result<Image<'static>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_output_size_says_what_a_resize_will_make() {
+        let by_edge = ResizeSettings { mode: ResizeMode::LongEdge(1000), allow_upscale: false };
+        assert_eq!(output_size(6000, 4000, &by_edge), (1000, 667));
+        assert_eq!(output_size(800, 600, &by_edge), (800, 600));
+        let enlarge = ResizeSettings { allow_upscale: true, ..by_edge };
+        assert_eq!(output_size(800, 600, &enlarge), (1000, 750));
+    }
+
     use unlight_color::output::{OutputSpace, TransferFunction};
 
     fn settings(mode: ResizeMode) -> ResizeSettings {

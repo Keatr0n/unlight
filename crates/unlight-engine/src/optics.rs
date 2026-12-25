@@ -101,6 +101,7 @@ struct SolveKey {
     distortion: f32,
     manual_distortion: f32,
     upright: Upright,
+    sideways: bool,
     guides: Vec<GuideLine>,
     allow_empty_corners: bool,
 }
@@ -351,6 +352,9 @@ impl OpticsState {
                 Segment { start: place(guide.start), end: place(guide.end) }
             })
             .collect();
+        if recipe.transform.upright_sideways {
+            return Ok(upright::solve_sideways(mode, &segments, &guides, self.focal));
+        }
         Ok(upright::solve(mode, &segments, &guides, self.focal))
     }
 
@@ -363,6 +367,7 @@ impl OpticsState {
             distortion: profile.as_deref().map_or(0.0, |profile| distortion_strength(&recipe.lens, profile)),
             manual_distortion: recipe.lens.manual_distortion,
             upright: recipe.transform.upright,
+            sideways: recipe.transform.upright_sideways,
             guides: recipe.transform.guides.clone(),
             allow_empty_corners: recipe.transform.allow_empty_corners,
         };

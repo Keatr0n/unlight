@@ -129,8 +129,9 @@ impl Destination<'_> {
         Err(io_error(self.directory)(ErrorKind::AlreadyExists.into()))
     }
 
-    /// Runs `write` against a temporary file, then gives it its final name.
-    pub fn write(&self, write: impl FnOnce(&mut dyn Write) -> Result<()>) -> Result<PathBuf> {
+    /// Runs `write` against a temporary file and syncs it, without giving it a name yet. The
+    /// finished bytes can wait for their turn to be published.
+    pub fn stage(&self, write: impl FnOnce(&mut dyn Write) -> Result<()>) -> Result<Staged> {
         let (temp, file) = TempFile::create(self.directory)?;
         let mut buffered = BufWriter::with_capacity(WRITE_BUFFER_BYTES, file);
         write(&mut buffered)?;
@@ -139,11 +140,54 @@ impl Destination<'_> {
             .into_inner()
             .map_err(|error| io_error(&temp.path)(error.into_error()))?;
         file.sync_all().map_err(io_error(&temp.path))?;
+        Ok(Staged {
+            temp,
+            directory: self.directory.to_owned(),
+            stem: self.stem.to_owned(),
+            extension: self.extension.to_owned(),
+            collision: self.collision,
+        })
+    }
 
-        let path = self.publish(&temp)?;
-        File::open(self.directory)
+    #[cfg(test)]
+    fn write(&self, write: impl FnOnce(&mut dyn Write) -> Result<()>) -> Result<PathBuf> {
+        self.stage(write)?.publish()
+    }
+}
+
+/// A complete file under a temporary name. Dropping it deletes the file.
+pub(crate) struct Staged {
+    temp: TempFile,
+    directory: PathBuf,
+    stem: String,
+    extension: String,
+    collision: CollisionPolicy,
+}
+
+impl Staged {
+    /// Takes the final name, which depends on what already exists, and syncs the directory.
+    pub fn publish(self) -> Result<PathBuf> {
+        self.publish_checked(|_, _, _| None)
+    }
+
+    /// Like `publish`, but first lets `check` see the folder, the name without extension and
+    /// the extension, as they are at this moment. A replacement name makes the file take the
+    /// first free number after it instead of overwriting or skipping.
+    pub fn publish_checked(mut self, check: impl FnOnce(&Path, &str, &str) -> Option<String>) -> Result<PathBuf> {
+        if let Some(stem) = check(&self.directory, &self.stem, &self.extension) {
+            self.stem = stem;
+            self.collision = CollisionPolicy::Unique;
+        }
+        let destination = Destination {
+            directory: &self.directory,
+            stem: &self.stem,
+            extension: &self.extension,
+            collision: self.collision,
+        };
+        let path = destination.publish(&self.temp)?;
+        File::open(&self.directory)
             .and_then(|directory| directory.sync_all())
-            .map_err(io_error(self.directory))?;
+            .map_err(io_error(&self.directory))?;
         Ok(path)
     }
 }

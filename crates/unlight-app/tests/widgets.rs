@@ -84,7 +84,17 @@ fn histogram_with_clipping() {
         data.bins[255] = 10_000;
         data.bins[256] = 10_000;
         let data = Histogram::new(data.bins);
-        histogram::show(ui, Some(&data), false, "clipping");
+        let value_text = |_: histogram::Zone| String::new();
+        histogram::show(
+            ui,
+            &histogram::Input {
+                histogram: Some(&data),
+                clipping: false,
+                clipping_tip: "clipping",
+                editable: true,
+                value_text: &value_text,
+            },
+        );
     });
 }
 

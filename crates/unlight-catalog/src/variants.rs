@@ -1,6 +1,7 @@
 use crate::{
     Catalog, Error, Flag, Label, PhotoId, Result, SnapshotId, VariantId, keywords::copy_keywords,
     model::now_ms,
+    recipe_look::Look,
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use unlight_recipe::Recipe;
@@ -25,6 +26,9 @@ pub struct Variant {
     /// Milliseconds since the Unix epoch. `None` while the recipe is the default.
     pub edited_at: Option<i64>,
     pub recipe: Recipe,
+    /// The stored text when it couldn't be read as a recipe. `recipe` is the default then. The
+    /// text stays in the history, so it can be recovered until the history's cap pushes it out.
+    pub unreadable_recipe: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -80,11 +84,15 @@ pub(crate) fn store_recipe(tx: &Transaction, id: VariantId, json: &str) -> Resul
         tx.prepare_cached("DELETE FROM variant_recipes WHERE variant_id = ?1")?.execute([id])?;
         tx.prepare_cached("UPDATE variants SET edited_at = NULL WHERE id = ?1")?.execute([id])?;
     } else {
+        let look = Look::of_json(json);
         tx.prepare_cached(
-            "INSERT INTO variant_recipes (variant_id, recipe) VALUES (?1, ?2)
-             ON CONFLICT (variant_id) DO UPDATE SET recipe = excluded.recipe",
+            "INSERT INTO variant_recipes (variant_id, recipe, render_hash, cropped, orientation)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (variant_id) DO UPDATE SET recipe = excluded.recipe,
+                 render_hash = excluded.render_hash, cropped = excluded.cropped,
+                 orientation = excluded.orientation",
         )?
-        .execute(params![id, json])?;
+        .execute(params![id, json, look.hash_column(), look.cropped, look.orientation_column()])?;
         tx.prepare_cached("UPDATE variants SET edited_at = ?2 WHERE id = ?1")?
             .execute(params![id, now_ms()])?;
     }
@@ -176,13 +184,17 @@ fn variant_from_row(row: &Row) -> rusqlite::Result<(Variant, Option<String>)> {
         label: row.get(5)?,
         edited_at: row.get(6)?,
         recipe: Recipe::default(),
+        unreadable_recipe: None,
     };
     Ok((variant, row.get(7)?))
 }
 
 fn with_recipe((mut variant, json): (Variant, Option<String>)) -> Result<Variant> {
     if let Some(json) = json {
-        variant.recipe = serde_json::from_str(&json)?;
+        match serde_json::from_str(&json) {
+            Ok(recipe) => variant.recipe = recipe,
+            Err(_) => variant.unreadable_recipe = Some(json),
+        }
     }
     Ok(variant)
 }
@@ -198,6 +210,29 @@ impl Catalog {
             Ok(conn.prepare_cached(&sql)?.query_row([id], variant_from_row).optional()?)
         })?;
         with_recipe(found.ok_or(not_found(id))?)
+    }
+
+    /// The master variant of the photo at `path`, if the catalog has it.
+    pub fn master_at(&self, path: &std::path::Path) -> Result<Option<VariantId>> {
+        let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
+            return Ok(None);
+        };
+        let (folder, name) = (
+            folder.to_string_lossy().into_owned(),
+            name.to_string_lossy().into_owned(),
+        );
+        self.read(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT v.id FROM variants v
+                     JOIN photos p ON p.id = v.photo_id
+                     JOIN folders f ON f.id = p.folder_id
+                     WHERE f.path = ?1 AND p.file_name = ?2 AND v.copy_name IS NULL",
+                    params![folder, name],
+                    |row| row.get(0),
+                )
+                .optional()?)
+        })
     }
 
     /// A photo's variants, master first.
@@ -254,6 +289,7 @@ impl Catalog {
                 return Err(Error::MasterVariant);
             }
             tx.execute("DELETE FROM variants WHERE id = ?1", [id])?;
+            crate::stacks::tidy_stacks(tx)?;
             Ok(())
         })
     }
@@ -306,7 +342,7 @@ impl Catalog {
                 return Ok(None);
             };
             move_to_step(tx, id, seq, &json)?;
-            Ok(Some(serde_json::from_str(&json)?))
+            Ok(Some(serde_json::from_str(&json).unwrap_or_default()))
         })
     }
 
@@ -321,7 +357,7 @@ impl Catalog {
             )?
             .ok_or(Error::NotFound { kind: "history step", id: seq })?;
             move_to_step(tx, id, seq, &json)?;
-            Ok(serde_json::from_str(&json)?)
+            Ok(serde_json::from_str(&json).unwrap_or_default())
         })
     }
 
@@ -346,7 +382,9 @@ impl Catalog {
             let rows = statement.query_map([id], |row| Ok((row.get(0)?, row.get(1)?)))?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         })?;
-        rows.into_iter().map(|(seq, json)| Ok((seq, serde_json::from_str(&json)?))).collect()
+        // A step that can't be read stays in the table, but shows as the default recipe, so
+        // the rest of the history still works.
+        Ok(rows.into_iter().map(|(seq, json)| (seq, serde_json::from_str(&json).unwrap_or_default())).collect())
     }
 
     /// Saves the variant's current recipe under `name`.
@@ -381,7 +419,7 @@ impl Catalog {
         })?;
         rows.into_iter()
             .map(|(snapshot, json)| {
-                Ok(Snapshot { recipe: serde_json::from_str(&json)?, ..snapshot })
+                Ok(Snapshot { recipe: serde_json::from_str(&json).unwrap_or_default(), ..snapshot })
             })
             .collect()
     }

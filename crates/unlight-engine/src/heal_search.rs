@@ -295,4 +295,17 @@ mod tests {
         let patchwork = Patchwork::new(&rgb, 20, 20);
         assert_eq!(patchwork.best_source([10.0, 10.0], 8.0, &[]), None);
     }
+
+    #[test]
+    fn spots_at_the_edges_or_of_odd_sizes_never_panic() {
+        let tiny = Patchwork::new(&[[0.5; 3]; 9], 3, 3);
+        let big = scene(|x, y| x * 0.001 + y * 0.002);
+        for patchwork in [&tiny, &big] {
+            for target in [[0.0, 0.0], [-5.0, 300.0], [199.0, 199.0], [f32::NAN, 10.0], [1.0e9, 1.0e9]] {
+                for radius in [0.0, 0.001, 1.0, 10.0, 5000.0, f32::NAN] {
+                    let _ = patchwork.best_source(target, radius, &[]);
+                }
+            }
+        }
+    }
 }

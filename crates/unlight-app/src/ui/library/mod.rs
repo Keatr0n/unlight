@@ -5,6 +5,7 @@ mod details;
 mod filter_bar;
 mod grid;
 mod sources;
+mod tree;
 mod views;
 
 use crate::{
@@ -79,7 +80,8 @@ fn toolbar(ui: &mut Ui, state: &mut AppState) {
                 ui.add_space(theme::GRID * 3.0);
                 filter_bar::sort_controls(ui, state);
                 ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-                    if state.library_view == LibraryView::Grid {
+                    let room = ui.available_width() >= CELL_SIZE_WIDTH + 8.0;
+                    if state.library_view == LibraryView::Grid && room {
                         ui.allocate_ui(vec2(CELL_SIZE_WIDTH, theme::ROW_HEIGHT), |ui| {
                             Slider::new(&CELL_SIZE, &mut state.grid_cell, DEFAULT_CELL).show(ui);
                         });
@@ -104,5 +106,7 @@ pub fn show(ui: &mut Ui, app: &mut App) {
                 LibraryView::Compare => views::compare(ui, app),
                 LibraryView::Survey => views::survey(ui, app),
             });
+        let area = ui.max_rect();
+        crate::ui::viewport::status_toast(ui, area, &mut app.state);
     });
 }

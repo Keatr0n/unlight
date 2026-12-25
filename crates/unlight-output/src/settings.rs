@@ -12,6 +12,7 @@ const MAX_QUALITY: u8 = 100;
 const MAX_JXL_DISTANCE: f32 = 25.0;
 const JXL_EFFORT_RANGE: std::ops::RangeInclusive<u8> = 1..=9;
 const MAX_AVIF_SPEED: u8 = 10;
+const MAX_PPI: u32 = 10_000;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -164,7 +165,9 @@ enum OutputSpaceDef {
     ProPhoto,
 }
 
+/// Missing fields take their defaults, so a settings file from an older version still loads.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ExportSettings {
     pub format: FormatSettings,
     /// The space the engine rendered into. Files embed its profile.
@@ -177,11 +180,31 @@ pub struct ExportSettings {
     /// Text with `{name}`, `{date}`, `{seq}`, `{camera}` and `{rating}` tokens.
     pub filename_template: String,
     pub collision: CollisionPolicy,
+    /// JPEG only: lowers the quality until the file fits, in kilobytes.
+    pub max_file_kb: Option<u32>,
+    /// Pixels per inch written into the metadata, which matters only for print.
+    pub ppi: Option<u32>,
+}
+
+impl Default for ExportSettings {
+    fn default() -> Self {
+        base(
+            FormatSettings::Jpeg(JpegSettings {
+                quality: 92,
+                subsampling: ChromaSubsampling::Yuv444,
+                effort: JpegEffort::Fast,
+            }),
+            OutputSpace::Srgb,
+        )
+    }
 }
 
 impl ExportSettings {
     pub fn validate(&self) -> Result<()> {
         self.format.validate()?;
+        if self.max_file_kb == Some(0) || self.ppi.is_some_and(|ppi| !(1..=MAX_PPI).contains(&ppi)) {
+            return Err(Error::Settings("file size limit or ppi is out of range".into()));
+        }
         filename::validate(&self.filename_template)?;
         if let Some(resize) = &self.resize {
             resize.validate()?;
@@ -216,6 +239,8 @@ fn base(format: FormatSettings, color_space: OutputSpace) -> ExportSettings {
         watermark: None,
         filename_template: "{name}".to_owned(),
         collision: CollisionPolicy::default(),
+        max_file_kb: None,
+        ppi: None,
     }
 }
 
@@ -331,6 +356,8 @@ mod tests {
             }),
             filename_template: "{date}_{name}_{seq}".into(),
             collision: CollisionPolicy::Skip,
+            max_file_kb: Some(800),
+            ppi: Some(300),
         }
     }
 
@@ -403,6 +430,30 @@ mod tests {
         assert!(avif(100, 10).validate().is_ok());
         assert!(avif(101, 6).validate().is_err());
         assert!(avif(50, 11).validate().is_err());
+    }
+
+    #[test]
+    fn settings_from_an_older_version_load_with_defaults() {
+        let mut json = serde_json::to_value(everything()).unwrap();
+        let fields = json.as_object_mut().unwrap();
+        fields.remove("max_file_kb");
+        fields.remove("ppi");
+        fields.remove("watermark");
+        fields.insert("a_field_from_the_future".into(), true.into());
+        let loaded: ExportSettings = serde_json::from_value(json).unwrap();
+        assert_eq!(loaded.max_file_kb, None);
+        assert_eq!(loaded.watermark, None);
+        assert_eq!(loaded.filename_template, "{date}_{name}_{seq}");
+        let empty: ExportSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty, ExportSettings::default());
+    }
+
+    #[test]
+    fn a_zero_size_limit_or_ppi_is_refused() {
+        let settings = |max_file_kb, ppi| ExportSettings { max_file_kb, ppi, ..everything() };
+        assert!(settings(Some(0), None).validate().is_err());
+        assert!(settings(None, Some(0)).validate().is_err());
+        assert!(settings(Some(500), Some(300)).validate().is_ok());
     }
 
     #[test]

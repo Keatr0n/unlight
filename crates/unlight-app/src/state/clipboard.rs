@@ -2,7 +2,8 @@
 
 use serde_json::{Map, Value};
 use unlight_catalog::PartialRecipe;
-use unlight_recipe::Recipe;
+use super::{crop::CropRect, view::Orientation};
+use unlight_recipe::{Mask, MaskShape, Recipe, Upright};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingGroup {
@@ -121,7 +122,18 @@ impl SettingGroup {
         )
     }
 
-    fn copy(self, from: &Recipe, to: &mut Recipe) {
+    /// Copies this group, turning what is tied to the sensor's axes so it looks the same on
+    /// screen. `from_view` and `to_view` are how each photo is shown, camera and user turns
+    /// together.
+    fn copy(self, from: &Recipe, to: &mut Recipe, [from_view, to_view]: [Orientation; 2]) {
+        match self {
+            Self::Transform => to.transform = carry_transform(&from.transform, from_view, to_view),
+            Self::Crop => to.crop = carry_crop(&from.crop, from_view, to_view),
+            _ => self.copy_plain(from, to),
+        }
+    }
+
+    fn copy_plain(self, from: &Recipe, to: &mut Recipe) {
         match self {
             Self::Treatment => to.black_and_white.enabled = from.black_and_white.enabled,
             Self::Profile => to.camera_profile = from.camera_profile.clone(),
@@ -150,15 +162,50 @@ impl SettingGroup {
             Self::Sharpening => to.detail.sharpening = from.detail.sharpening,
             Self::NoiseReduction => to.detail.noise_reduction = from.detail.noise_reduction,
             Self::LensCorrections => to.lens = from.lens,
-            Self::Transform => to.transform = from.transform.clone(),
+            Self::Transform | Self::Crop => {}
             Self::Effects => to.effects = from.effects,
             Self::Calibration => to.calibration = from.calibration,
-            Self::Crop => to.crop = from.crop,
-            Self::Masks => to.masks = from.masks.clone(),
+            Self::Masks => {
+                let own: Vec<Mask> = to
+                    .masks
+                    .iter()
+                    .filter(|mask| is_photo_specific(mask))
+                    .cloned()
+                    .collect();
+                to.masks = portable_masks(&from.masks);
+                to.masks.extend(own);
+            }
             Self::Healing => to.healing = from.healing.clone(),
             Self::RedEye => to.red_eye = from.red_eye.clone(),
         }
     }
+}
+
+fn carry_transform(from: &unlight_recipe::Transform, from_view: Orientation, to_view: Orientation) -> unlight_recipe::Transform {
+    if from_view == to_view {
+        return from.clone();
+    }
+    let mut carried = from.as_displayed(from_view).from_displayed(to_view);
+    let follows_vertical = matches!(carried.upright, Upright::Vertical | Upright::Auto);
+    carried.upright_sideways = follows_vertical && to_view.swaps_axes();
+    let place = |point: [f32; 2]| to_view.to_sensor(from_view.to_display(point));
+    for guide in &mut carried.guides {
+        guide.start = place(guide.start);
+        guide.end = place(guide.end);
+    }
+    carried
+}
+
+fn carry_crop(from: &unlight_recipe::Crop, from_view: Orientation, to_view: Orientation) -> unlight_recipe::Crop {
+    if from_view == to_view {
+        return *from;
+    }
+    let shown = CropRect::from_crop(from, from_view);
+    let mut carried = *from;
+    shown.apply_to(&mut carried, to_view);
+    let seen_angle = if from_view.mirrors() { -from.angle } else { from.angle };
+    carried.angle = if to_view.mirrors() { -seen_angle } else { seen_angle };
+    carried
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -201,6 +248,50 @@ fn merge(target: &mut Map<String, Value>, section: &str, value: Value) {
     }
 }
 
+/// An AI selection is a picture of one photo's subject or sky. On another photo it would
+/// select the wrong thing, so a mask that uses one stays with its photo.
+fn is_photo_specific(mask: &Mask) -> bool {
+    mask.components
+        .iter()
+        .any(|component| matches!(component.shape, MaskShape::Raster { .. }))
+}
+
+/// The masks that mean the same thing on any photo.
+pub fn portable_masks(masks: &[Mask]) -> Vec<Mask> {
+    masks
+        .iter()
+        .filter(|mask| !is_photo_specific(mask))
+        .cloned()
+        .collect()
+}
+
+/// How many masks stay behind when these are copied to another photo.
+pub fn photo_specific_count(masks: &[Mask]) -> usize {
+    masks.iter().filter(|mask| is_photo_specific(mask)).count()
+}
+
+/// The same, for a recipe-shaped JSON object: masks that use a raster are dropped.
+fn drop_photo_specific(settings: &mut Map<String, Value>) {
+    let Some(Value::Array(masks)) = settings.get_mut("masks") else {
+        return;
+    };
+    masks.retain(|mask| {
+        let components = mask.get("components").and_then(Value::as_array);
+        !components.is_some_and(|components| {
+            components.iter().any(|component| {
+                component.pointer("/shape/kind").and_then(Value::as_str) == Some("raster")
+            })
+        })
+    });
+}
+
+/// A preset without the masks that belong to the photo it was made on.
+pub fn portable_preset(preset: &PartialRecipe) -> PartialRecipe {
+    let mut settings = as_object(serde_json::to_value(preset));
+    drop_photo_specific(&mut settings);
+    PartialRecipe::from_settings(settings)
+}
+
 /// Keeps only the selected groups of a recipe-shaped JSON object.
 fn select_settings(settings: &Map<String, Value>, selection: &SettingSelection) -> Map<String, Value> {
     let mut kept = Map::new();
@@ -240,30 +331,57 @@ fn as_object(value: Result<Value, serde_json::Error>) -> Map<String, Value> {
 /// The selected groups of a recipe, for saving as a preset.
 pub fn partial_recipe(recipe: &Recipe, selection: &SettingSelection) -> PartialRecipe {
     let settings = as_object(serde_json::to_value(recipe));
-    PartialRecipe::from_settings(select_settings(&settings, selection))
+    let mut kept = select_settings(&settings, selection);
+    drop_photo_specific(&mut kept);
+    PartialRecipe::from_settings(kept)
 }
 
 /// A preset cut down to the selected groups, for applying part of one.
 pub fn narrow_preset(preset: &PartialRecipe, selection: &SettingSelection) -> PartialRecipe {
     let settings = as_object(serde_json::to_value(preset));
-    PartialRecipe::from_settings(select_settings(&settings, selection))
+    let mut kept = select_settings(&settings, selection);
+    drop_photo_specific(&mut kept);
+    PartialRecipe::from_settings(kept)
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct CopiedSettings {
     recipe: Recipe,
     selection: SettingSelection,
+    /// How the photo it came from was shown.
+    shown: Orientation,
 }
 
 impl CopiedSettings {
     pub fn new(recipe: Recipe, selection: SettingSelection) -> Self {
-        Self { recipe, selection }
+        Self { shown: recipe.orientation, recipe, selection }
     }
 
+    /// How many of the copied masks can't go to another photo.
+    pub fn masks_left_behind(&self) -> usize {
+        if self.selection.contains(SettingGroup::Masks) {
+            photo_specific_count(&self.recipe.masks)
+        } else {
+            0
+        }
+    }
+
+    /// Records how the source photo is shown, camera orientation included.
+    pub fn shown_as(mut self, shown: Orientation) -> Self {
+        self.shown = shown;
+        self
+    }
+
+    /// Pastes onto a photo shown the same way as the source.
     pub fn paste_onto(&self, target: &mut Recipe) {
+        self.paste_onto_shown_as(target, self.shown);
+    }
+
+    /// Pastes onto a photo shown as `target_shown`, so geometry lands the same on screen.
+    pub fn paste_onto_shown_as(&self, target: &mut Recipe, target_shown: Orientation) {
         for group in SettingGroup::ALL {
             if self.selection.contains(group) {
-                group.copy(&self.recipe, target);
+                group.copy(&self.recipe, target, [self.shown, target_shown]);
             }
         }
     }
@@ -288,6 +406,111 @@ mod tests {
         };
         recipe.detail.sharpening.amount = 80.0;
         recipe
+    }
+
+    fn ai_mask() -> Mask {
+        Mask {
+            name: "Subject".into(),
+            components: vec![unlight_recipe::MaskComponent {
+                shape: MaskShape::Raster {
+                    id: "a".repeat(64),
+                    inverted: false,
+                },
+                subtract: false,
+            }],
+            ..Mask::default()
+        }
+    }
+
+    fn brush_mask() -> Mask {
+        Mask {
+            name: "Brush".into(),
+            ..Mask::default()
+        }
+    }
+
+    #[test]
+    fn an_ai_mask_is_not_pasted_onto_another_photo_but_the_others_are() {
+        let source = Recipe {
+            masks: vec![brush_mask(), ai_mask()],
+            ..Recipe::default()
+        };
+        let mut selection = SettingSelection::default();
+        selection.set(SettingGroup::Masks, true);
+        let copied = CopiedSettings::new(source, selection);
+        let mut target = Recipe::default();
+        copied.paste_onto(&mut target);
+        assert_eq!(target.masks, vec![brush_mask()]);
+        assert_eq!(copied.masks_left_behind(), 1);
+    }
+
+    #[test]
+    fn pasting_masks_keeps_the_targets_own_ai_mask() {
+        let source = Recipe {
+            masks: vec![brush_mask()],
+            ..Recipe::default()
+        };
+        let mut selection = SettingSelection::default();
+        selection.set(SettingGroup::Masks, true);
+        let mut target = Recipe {
+            masks: vec![ai_mask()],
+            ..Recipe::default()
+        };
+        CopiedSettings::new(source, selection).paste_onto(&mut target);
+        assert_eq!(target.masks, vec![brush_mask(), ai_mask()]);
+    }
+
+    #[test]
+    fn presets_never_carry_an_ai_mask() {
+        let recipe = Recipe {
+            masks: vec![brush_mask(), ai_mask()],
+            ..Recipe::default()
+        };
+        let mut selection = SettingSelection::default();
+        selection.set(SettingGroup::Masks, true);
+        let preset = partial_recipe(&recipe, &selection);
+        let applied = portable_preset(&preset)
+            .apply_to(&Recipe::default())
+            .unwrap();
+        assert_eq!(applied.masks, vec![brush_mask()]);
+        assert_eq!(
+            narrow_preset(&preset, &selection)
+                .apply_to(&Recipe::default())
+                .unwrap()
+                .masks,
+            vec![brush_mask()]
+        );
+    }
+
+    #[test]
+    fn transform_and_crop_land_the_same_on_screen_when_the_target_is_turned_differently() {
+        let mut selection = SettingSelection::default();
+        selection.set_all(false);
+        selection.set(SettingGroup::Transform, true);
+        selection.set(SettingGroup::Crop, true);
+        let mut portrait = Recipe::default();
+        portrait.transform.horizontal = 40.0;
+        portrait.transform.upright = Upright::Vertical;
+        portrait.transform.upright_sideways = true;
+        portrait.crop = Crop { left: 0.0, top: 0.2, right: 0.5, bottom: 0.6, angle: 2.0 };
+        let copied = CopiedSettings::new(portrait.clone(), selection).shown_as(Orientation::RotateCw);
+
+        let mut upright_target = Recipe::default();
+        copied.paste_onto_shown_as(&mut upright_target, Orientation::Normal);
+        assert_eq!(upright_target.transform.vertical, 40.0);
+        assert_eq!(upright_target.transform.horizontal, 0.0);
+        assert!(!upright_target.transform.upright_sideways);
+        let (a, b) = (
+            CropRect::from_crop(&portrait.crop, Orientation::RotateCw),
+            CropRect::from_crop(&upright_target.crop, Orientation::Normal),
+        );
+        assert_eq!((a.left, a.top, a.right, a.bottom), (b.left, b.top, b.right, b.bottom));
+        assert_eq!(upright_target.crop.angle, 2.0);
+
+        let mut same = Recipe::default();
+        copied.paste_onto_shown_as(&mut same, Orientation::RotateCw);
+        assert_eq!(same.transform, portrait.transform);
+        assert_eq!(same.crop, portrait.crop);
     }
 
     #[test]

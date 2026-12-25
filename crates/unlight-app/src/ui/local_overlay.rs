@@ -9,7 +9,7 @@ use crate::{
 use eframe::egui::{Color32, CursorIcon, Painter, Pos2, Response, Stroke, Ui};
 use std::f32::consts::TAU;
 use unlight_engine::{EngineError, Geometry};
-use unlight_recipe::{HealSpot, MaskShape, Recipe, RedEye};
+use unlight_recipe::{HealSpot, Mask, MaskShape, Recipe, RedEye};
 
 const GRAB_DISTANCE: f32 = 10.0;
 const HANDLE_RADIUS: f32 = 5.0;
@@ -425,13 +425,23 @@ fn masks_tool(
     live: &mut LivePhoto,
     mapping: &Mapping<'_>,
 ) {
+    state.local.dragging = response.dragged() && matches!(gesture, Some(LocalGesture::Stroke { .. } | LocalGesture::Mask { .. }));
     if state.local.picking_colour {
         pick_colour(ui, response, state, live, mapping);
     }
+    let hover = response.hover_pos();
+    if response.clicked()
+        && !state.local.picking_colour
+        && let Some(pos) = hover
+        && let Some(pinned) = pin_at(state, mapping, pos)
+    {
+        state.select_mask(pinned);
+        return;
+    }
     let Some(index) = state.current_mask_index() else {
+        paint_pins(ui, state, mapping, hover);
         return;
     };
-    let hover = response.hover_pos();
     if response.drag_started()
         && !state.local.picking_colour
         && let Some(pos) = ui.input(|input| input.pointer.press_origin())
@@ -440,7 +450,10 @@ fn masks_tool(
         let modifiers = ui.input(|input| input.modifiers);
         let erasing = state.local.brush.erase || modifiers.alt;
         match pick_handle(&recipe, index, mapping, pos) {
-            Some((component, handle)) => *gesture = Some(LocalGesture::Mask { component, handle }),
+            Some((component, handle)) => {
+                state.select_component(component);
+                *gesture = Some(LocalGesture::Mask { component, handle });
+            }
             None => begin_stroke(state, gesture, mapping.to_source(pos), modifiers.shift, erasing),
         }
     }
@@ -461,6 +474,7 @@ fn masks_tool(
     };
     let painter = ui.painter_at(mapping.input.space.image);
     let paints = brush_component(recipe, index).is_some();
+    let over_handle = hover.is_some_and(|pos| pick_handle(recipe, index, mapping, pos).is_some());
     if let Some(mask) = recipe.masks.get(index) {
         for component in &mask.components {
             match component.shape {
@@ -474,8 +488,56 @@ fn masks_tool(
             }
         }
     }
-    if let (true, Some(pos)) = (paints, hover) {
+    paint_pins(ui, state, mapping, hover);
+    if state.local.dragging {
+        ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+    } else if over_handle {
+        ui.ctx().set_cursor_icon(CursorIcon::Grab);
+    } else if let (true, Some(pos)) = (paints, hover) {
         brush_cursor(ui, &painter, state, mapping, pos);
+    }
+}
+
+/// Where a mask's pin sits on the photo: its gradient's middle, its ellipse's centre or the
+/// first touch of the brush.
+fn pin_anchor(mask: &Mask) -> Option<[f32; 2]> {
+    mask.components.iter().find_map(|component| match &component.shape {
+        MaskShape::Linear { start, end } => Some([(start[0] + end[0]) * 0.5, (start[1] + end[1]) * 0.5]),
+        MaskShape::Radial { center, radii, .. } if *radii != [0.0; 2] => Some(*center),
+        MaskShape::Brush { dabs } => dabs.first().map(|dab| dab.position),
+        _ => None,
+    })
+}
+
+/// The unselected mask whose pin is under the pointer.
+fn pin_at(state: &AppState, mapping: &Mapping<'_>, pos: Pos2) -> Option<usize> {
+    let masks = &state.edit()?.recipe.masks;
+    let selected = state.current_mask_index();
+    masks.iter().enumerate().find_map(|(index, mask)| {
+        let anchor = pin_anchor(mask).filter(|_| mask.enabled && Some(index) != selected)?;
+        (mapping.to_screen(anchor).distance(pos) <= GRAB_DISTANCE).then_some(index)
+    })
+}
+
+/// A small pin for every mask but the selected one, so any of them can be picked on the photo.
+fn paint_pins(ui: &Ui, state: &AppState, mapping: &Mapping<'_>, hover: Option<Pos2>) {
+    let Some(edit) = state.edit() else {
+        return;
+    };
+    let painter = ui.painter_at(mapping.input.space.image);
+    let selected = state.current_mask_index();
+    for (index, mask) in edit.recipe.masks.iter().enumerate() {
+        let Some(anchor) = pin_anchor(mask).filter(|_| mask.enabled && Some(index) != selected) else {
+            continue;
+        };
+        let at = mapping.to_screen(anchor);
+        let near = hover.is_some_and(|pos| at.distance(pos) <= GRAB_DISTANCE);
+        if near {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        let ring = if near { Color32::WHITE } else { Color32::from_white_alpha(200) };
+        painter.circle_filled(at, HANDLE_RADIUS + 1.5, Color32::from_black_alpha(110));
+        painter.circle(at, HANDLE_RADIUS, if near { theme::ACCENT } else { theme::PANEL_DEEP }, Stroke::new(1.5, ring));
     }
 }
 

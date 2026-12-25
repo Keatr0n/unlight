@@ -31,6 +31,9 @@ pub struct PhotoEdit {
     pub variant: VariantId,
     pub recipe: Recipe,
     pub snapshots: Vec<Snapshot>,
+    /// Set when the stored recipe couldn't be read and this edit started from the default. The
+    /// stored text is still in the catalog's history.
+    pub unreadable_recipe: Option<String>,
     history: History,
     pending: Option<PendingChange>,
     writes: Vec<Write>,
@@ -48,6 +51,7 @@ impl PhotoEdit {
             variant,
             recipe,
             snapshots,
+            unreadable_recipe: None,
             history,
             pending: None,
             writes: Vec::new(),
@@ -172,6 +176,8 @@ impl PhotoEdit {
         });
     }
 
+    /// A snapshot is the whole edit, so it brings back how the photo was turned too, as the
+    /// history does. Only Reset All leaves the turn alone.
     pub fn restore_snapshot(&mut self, index: usize) {
         if let Some(snapshot) = self.snapshots.get(index) {
             self.recipe = snapshot.recipe.clone();
@@ -355,6 +361,32 @@ mod tests {
         assert_eq!(edit.recipe.basic.exposure, 1.0);
         assert_eq!(edit.history().current_label(), "Snapshot: Bright");
         assert_eq!(edit.history().entries().len(), 4);
+    }
+
+    #[test]
+    fn a_snapshot_brings_back_the_turn_and_what_follows_it() {
+        use unlight_recipe::{Orientation, Upright};
+        let mut edit = edit();
+        edit.recipe.turn(Orientation::RotateCw);
+        edit.recipe.transform.upright = Upright::Vertical;
+        edit.recipe.transform.upright_sideways = true;
+        edit.settle(false, 0.0);
+        edit.take_snapshot("Sideways".into());
+        edit.snapshots.push(Snapshot {
+            id: SnapshotId(1),
+            variant: VariantId(1),
+            name: "Sideways".into(),
+            recipe: edit.recipe.clone(),
+            created_at: 0,
+        });
+        edit.recipe.turn(Orientation::RotateCcw);
+        edit.settle(false, 1.0);
+        assert_eq!(edit.recipe.orientation, Orientation::Normal);
+        assert!(!edit.recipe.transform.upright_sideways);
+        edit.restore_snapshot(0);
+        edit.settle(false, 2.0);
+        assert_eq!(edit.recipe.orientation, Orientation::RotateCw);
+        assert!(edit.recipe.transform.upright_sideways);
     }
 
     #[test]

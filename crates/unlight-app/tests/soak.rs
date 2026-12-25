@@ -10,7 +10,7 @@ use std::{
 };
 use unlight_app::{
     export::{ExportEvent, ExportJob, Exporter},
-    state::transfer::ExportForm,
+    export_plan::{ExportPlan, Location},
 };
 use unlight_catalog::{CancelToken, Catalog, Filter, Page, Sort, VariantId};
 use unlight_output::CollisionPolicy;
@@ -91,10 +91,16 @@ fn a_thousand_photo_batch_loses_no_device() {
         .collect();
 
     let output = dir.path().join("exports");
-    let mut settings = ExportForm::new(output.display().to_string()).unwrap().settings;
-    settings.collision = CollisionPolicy::Overwrite;
-    settings.filename_template = "{name}".to_owned();
-    let job = ExportJob { variants, settings, directory: output };
+    let settings = unlight_output::ExportSettings {
+        collision: CollisionPolicy::Overwrite,
+        filename_template: "{name}".to_owned(),
+        ..unlight_output::ExportSettings::default()
+    };
+    let plan = ExportPlan {
+        location: Location { folder: output.display().to_string(), ..Location::default() },
+        ..ExportPlan::default()
+    };
+    let job = ExportJob { variants, settings, plan };
     let exporter = Exporter::start(catalog, job, Arc::new(|| {})).unwrap();
 
     let start = Instant::now();

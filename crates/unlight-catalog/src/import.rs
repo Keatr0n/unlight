@@ -3,12 +3,14 @@
 //! the calling thread. Everything except a database failure is recorded and survived.
 
 use crate::{
-    Catalog, Error, Fingerprint, FolderId, PhotoId, PhotoStatus, Result,
+    Catalog, Error, Fingerprint, FolderId, PhotoId, PhotoStatus, Result, VariantId,
     clause::subtree_range,
     error::io_error,
+    keywords::copy_keywords,
     model::FileStamp,
     photos::set_status,
     sidecars::{apply_sidecar, is_dirty, record_conflict, record_synced},
+    variants::{commit_step, recipe_json},
     xmp::{XmpData, read_sidecar, sidecar_candidates},
 };
 use rayon::prelude::*;
@@ -27,6 +29,7 @@ use std::{
     thread,
 };
 use unlight_raw::{PhotoInfo, read_metadata};
+use unlight_recipe::Recipe;
 use walkdir::{DirEntry, WalkDir};
 use xxhash_rust::xxh3::Xxh3;
 
@@ -436,8 +439,8 @@ fn insert_photo(
 ) -> Result<PhotoId> {
     let (directory, name) = split_path(&file.path)?;
     tx.prepare_cached(
-        "INSERT INTO photos (folder_id, file_name, size, mtime_ns, fingerprint)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
+        "INSERT INTO photos (folder_id, file_name, size, mtime_ns, fingerprint, import_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, -1)",
     )?
     .execute(params![
         folders.get(directory),
@@ -576,6 +579,21 @@ fn store_outcome(tx: &Transaction, outcome: Outcome, store: &mut Store) -> Resul
     }
 }
 
+/// The master variant of the photo at `path`, if the catalog has it.
+fn master_in(conn: &Connection, path: &Path) -> Result<Option<VariantId>> {
+    let (directory, name) = split_path(path)?;
+    Ok(conn
+        .query_row(
+            "SELECT v.id FROM variants v
+             JOIN photos p ON p.id = v.photo_id
+             JOIN folders f ON f.id = p.folder_id
+             WHERE f.path = ?1 AND p.file_name = ?2 AND v.copy_name IS NULL",
+            params![path_text(directory)?, name],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
 fn is_under_any(path: &Path, roots: &[PathBuf]) -> bool {
     roots.iter().any(|root| path.starts_with(root))
 }
@@ -617,12 +635,89 @@ impl Catalog {
         self.run_and_store(tasks, cancel, &mut store, &mut on_progress)?;
         let moved = store.moved;
 
+        self.finish_import()?;
         report.cancelled = cancel.is_cancelled();
         if !report.cancelled {
             report.missing = self.mark_missing(&known, &moved, &walked.unreadable)?;
             self.optimize()?;
         }
         Ok(report)
+    }
+
+    /// Gives the photos this scan added, even if it was cancelled part way, one import number,
+    /// which "Last Import" finds again.
+    fn finish_import(&self) -> Result<()> {
+        self.write(|tx| {
+            tx.execute(
+                "UPDATE photos SET import_id = (SELECT max(max(import_id), 0) + 1 FROM photos)
+                 WHERE import_id = -1",
+                [],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Adds one file to the catalog and gives it what `source` has, all in one transaction, so
+    /// a derived photo (a denoised copy, say) is never in the catalog without its recipe.
+    /// It starts from `recipe` with a history step called `label`, and takes `source`'s rating,
+    /// flag, colour label, keywords and collections. Nothing else is scanned, and a file the
+    /// catalog already has is given the same treatment rather than added twice.
+    pub fn add_derived(
+        &self,
+        path: &Path,
+        source: VariantId,
+        recipe: &Recipe,
+        label: &str,
+    ) -> Result<VariantId> {
+        let path = fs::canonicalize(path).map_err(io_error(path))?;
+        let (directory, _) = split_path(&path)?;
+        let stamp = FileStamp::of(&fs::metadata(&path).map_err(io_error(&path))?);
+        let read = read_file(&path).map_err(io_error(&path))?;
+        if let Err(message) = &read.info {
+            return Err(Error::Decode(format!("{}: {message}", path.display())));
+        }
+        let json = recipe_json(recipe)?;
+        let _turn = self.lock_scan_turn();
+        self.write(|tx| {
+            let file = FoundFile {
+                path: path.clone(),
+                stamp,
+            };
+            let folders = ensure_folders(tx, directory, std::slice::from_ref(&file))?;
+            let existing = master_in(tx, &path)?;
+            let variant = match existing {
+                Some(variant) => variant,
+                None => {
+                    let photo = insert_photo(tx, &file, &read, &folders)?;
+                    // It belongs with its source's import, and isn't an import of its own.
+                    tx.execute(
+                        "UPDATE photos SET import_id = (
+                             SELECT p.import_id FROM photos p JOIN variants v ON v.photo_id = p.id WHERE v.id = ?1)
+                         WHERE id = ?2",
+                        params![source, photo],
+                    )?;
+                    tx.query_row(
+                        "SELECT id FROM variants WHERE photo_id = ?1 AND copy_name IS NULL",
+                        [photo],
+                        |row| row.get(0),
+                    )?
+                }
+            };
+            tx.execute(
+                "UPDATE variants SET (rating, flag, label) =
+                    (SELECT rating, flag, label FROM variants WHERE id = ?1)
+                 WHERE id = ?2",
+                params![source, variant],
+            )?;
+            copy_keywords(tx, source, variant)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO collection_variants (collection_id, variant_id)
+                 SELECT collection_id, ?2 FROM collection_variants WHERE variant_id = ?1",
+                params![source, variant],
+            )?;
+            commit_step(tx, variant, label, &json)?;
+            Ok(variant)
+        })
     }
 
     fn run_and_store(

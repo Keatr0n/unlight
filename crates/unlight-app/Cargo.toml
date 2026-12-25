@@ -23,6 +23,7 @@ ai = ["dep:unlight-ai"]
 [dependencies]
 unlight-ai = { workspace = true, optional = true }
 unlight-catalog.workspace = true
+unlight-deliver.workspace = true
 unlight-engine.workspace = true
 unlight-merge.workspace = true
 unlight-output.workspace = true
@@ -42,6 +43,7 @@ wgpu.workspace = true
 
 [dev-dependencies]
 egui_kittest = { version = "0.37", features = ["wgpu", "eframe", "snapshot"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
 jpeg-encoder.workspace = true
 rusqlite.workspace = true
 tempfile.workspace = true

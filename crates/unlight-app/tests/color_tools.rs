@@ -9,7 +9,7 @@ use std::{env, fs, path::Path};
 use support::{app, editing_raw, library_app, live, recipe, row, sample, save, settle, steps, synthetic_raw};
 use unlight_app::{
     action::Action,
-    state::{Effect, proof::ProofChoice},
+    state::proof::ProofChoice,
 };
 use unlight_engine::OutputSpace;
 use unlight_output::icc_profile;
@@ -129,7 +129,7 @@ fn the_gamut_warning_paints_what_the_target_cannot_hold() {
     let histogram = harness.state().renderer.histogram().expect("a histogram");
     assert!(
         histogram.highlight_clipping()[2] < 0.01,
-        "a red photo has no white blue channel, so that would be the warning colour being counted"
+        "a red photo has no white blue channel, so that would be the warning color being counted"
     );
     harness.state_mut().state.apply(Action::ToggleGamutWarning);
     harness.step();
@@ -143,15 +143,14 @@ fn export_to(harness: &mut support::TestApp, folder: &Path) -> Vec<u8> {
     harness.step();
     let form = harness.state_mut().state.export_form.as_mut().expect("export form");
     form.choose_preset(0);
-    form.directory = folder.display().to_string();
+    form.config.location.folder = folder.display().to_string();
     harness.step();
-    harness.state_mut().state.effects.push(Effect::StartExport);
+    harness.state_mut().state.start_export_from_form();
     harness.step();
-    settle(harness, |app| app.state.export_run.as_ref().is_some_and(|run| run.finished));
-    let run = harness.state().state.export_run.clone().expect("a finished run");
+    settle(harness, |app| app.state.export.runs.last().is_some_and(|run| run.finished));
+    let run = harness.state().state.export.runs.last().cloned().expect("a finished run");
     assert!(run.failures.is_empty(), "{:?}", run.failures);
-    harness.state_mut().state.export_run = None;
-    harness.state_mut().state.dialog = None;
+    harness.state_mut().state.export.clear_finished();
     let files: Vec<_> = fs::read_dir(folder).expect("the folder").flatten().collect();
     assert_eq!(files.len(), 1);
     fs::read(files[0].path()).expect("the file")

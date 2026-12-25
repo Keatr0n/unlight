@@ -1,7 +1,10 @@
 use super::{param, param_gradient};
 use crate::{
     state::edit::PhotoEdit,
-    ui::widgets::{controls::subheading, slider::Spec},
+    ui::widgets::{
+        controls::subheading,
+        slider::{Reveals, Spec},
+    },
 };
 use eframe::egui::{Color32, Ui};
 
@@ -10,9 +13,9 @@ const MIDPOINT: Spec = Spec::amount("Midpoint", 100.0).named("Vignette Midpoint"
 const ROUNDNESS: Spec = Spec::bipolar("Roundness", 100.0).named("Vignette Roundness");
 const FEATHER: Spec = Spec::amount("Feather", 100.0).named("Vignette Feather");
 const HIGHLIGHTS: Spec = Spec::amount("Highlights", 100.0).named("Vignette Highlights");
-const GRAIN_AMOUNT: Spec = Spec::amount("Amount", 100.0).named("Grain Amount");
-const GRAIN_SIZE: Spec = Spec::amount("Size", 100.0).named("Grain Size");
-const ROUGHNESS: Spec = Spec::amount("Roughness", 100.0).named("Grain Roughness");
+const GRAIN_AMOUNT: Spec = Spec::amount("Amount", 100.0).named("Grain Amount").reveals(Reveals::Fine);
+const GRAIN_SIZE: Spec = Spec::amount("Size", 100.0).named("Grain Size").reveals(Reveals::Fine);
+const ROUGHNESS: Spec = Spec::amount("Roughness", 100.0).named("Grain Roughness").reveals(Reveals::Fine);
 
 const SHADOW_TINT: Spec = Spec::bipolar("Tint", 100.0).named("Shadow Tint");
 const RED_HUE: Spec = Spec::bipolar("Hue", 100.0).named("Red Primary Hue");

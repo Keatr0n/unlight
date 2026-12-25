@@ -1,7 +1,9 @@
 use crate::error::{EngineError, Result};
+use crate::pipelines::{Compiler, Pipelines, Precision};
 use std::{
-    env,
-    sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}},
+    env, fs,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock, atomic::{AtomicBool, Ordering}},
     time::Duration,
 };
 
@@ -19,6 +21,11 @@ pub struct GpuContext {
     lost: Arc<AtomicBool>,
     lost_reason: Arc<Mutex<Option<String>>>,
     first_error: Arc<Mutex<Option<String>>>,
+    /// The driver's compiled-shader cache, when the adapter has one and a file was given.
+    pipeline_cache: Option<wgpu::PipelineCache>,
+    pipeline_cache_file: Option<PathBuf>,
+    /// Every engine on this device shares one set of compiled pipelines per precision.
+    shared: [OnceLock<Arc<Pipelines>>; 2],
 }
 
 fn adapter_rank(info: &wgpu::AdapterInfo) -> u8 {
@@ -33,10 +40,17 @@ fn adapter_rank(info: &wgpu::AdapterInfo) -> u8 {
 impl GpuContext {
     /// Opens the best Vulkan adapter. `UNLIGHT_ADAPTER` picks one by name substring.
     pub fn new() -> Result<Arc<Self>> {
-        pollster::block_on(Self::open())
+        pollster::block_on(Self::open(None))
     }
 
-    async fn open() -> Result<Arc<Self>> {
+    /// Like `new`, and keeps the driver's compiled shaders in `cache_file` between runs, so
+    /// the second start doesn't compile them again. A missing, corrupt or foreign file is
+    /// ignored and replaced.
+    pub fn with_pipeline_cache(cache_file: PathBuf) -> Result<Arc<Self>> {
+        pollster::block_on(Self::open(Some(cache_file)))
+    }
+
+    async fn open(cache_file: Option<PathBuf>) -> Result<Arc<Self>> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::VULKAN,
             ..wgpu::InstanceDescriptor::new_without_display_handle()
@@ -56,7 +70,7 @@ impl GpuContext {
         if !available.contains(wgpu::Features::FLOAT32_FILTERABLE) {
             return Err(EngineError::MissingFeature("FLOAT32_FILTERABLE"));
         }
-        let optional = wgpu::Features::TIMESTAMP_QUERY;
+        let optional = wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::PIPELINE_CACHE;
         let required_features = wgpu::Features::FLOAT32_FILTERABLE | (available & optional);
 
         let (device, queue) = adapter
@@ -84,7 +98,26 @@ impl GpuContext {
             error_slot.lock().unwrap().get_or_insert_with(|| error.to_string());
         }));
 
+        let pipeline_cache = cache_file
+            .as_ref()
+            .filter(|_| device.features().contains(wgpu::Features::PIPELINE_CACHE))
+            .map(|file| {
+                let data = fs::read(file).ok();
+                // SAFETY: the data is either absent or a file we wrote from `get_data`; the
+                // backend checks its header against this adapter and, with `fallback`, starts
+                // empty instead of failing when it doesn't match.
+                unsafe {
+                    device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
+                        label: Some("unlight pipelines"),
+                        data: data.as_deref(),
+                        fallback: true,
+                    })
+                }
+            });
         Ok(Arc::new(Self {
+            pipeline_cache,
+            pipeline_cache_file: cache_file,
+            shared: [OnceLock::new(), OnceLock::new()],
             instance,
             info: adapter.get_info(),
             adapter,
@@ -95,6 +128,33 @@ impl GpuContext {
             lost_reason,
             first_error,
         }))
+    }
+
+    pub(crate) fn pipeline_cache(&self) -> Option<&wgpu::PipelineCache> {
+        self.pipeline_cache.as_ref()
+    }
+
+    /// The compiled pipelines for this device, built by whichever caller asks first while the
+    /// others wait, rather than once per engine.
+    pub(crate) fn shared_pipelines(&self, precision: Precision) -> Arc<Pipelines> {
+        let slot = &self.shared[usize::from(precision == Precision::F32)];
+        slot.get_or_init(|| {
+            let built = Arc::new(Pipelines::build(&Compiler::of(self), precision));
+            self.save_pipeline_cache();
+            built
+        })
+        .clone()
+    }
+
+    /// Writes the driver's shader cache next to where it was read from, by rename so a crash
+    /// can't leave half a file. Does nothing without a cache file.
+    pub fn save_pipeline_cache(&self) {
+        let (Some(cache), Some(file)) = (&self.pipeline_cache, &self.pipeline_cache_file) else {
+            return;
+        };
+        if let Some(data) = cache.get_data() {
+            write_atomically(file, &data);
+        }
     }
 
     pub fn is_lost(&self) -> bool {
@@ -127,9 +187,31 @@ impl GpuContext {
         poll.map(|_| ()).map_err(|error| EngineError::DeviceLost(error.to_string()))
     }
 
+    /// Blocks until one submission, and everything before it, has finished.
+    pub fn wait_for(&self, index: wgpu::SubmissionIndex) -> Result<()> {
+        let poll = self.device.poll(wgpu::PollType::Wait {
+            submission_index: Some(index),
+            timeout: Some(WAIT_TIMEOUT),
+        });
+        self.check()?;
+        poll.map(|_| ()).map_err(|error| EngineError::DeviceLost(error.to_string()))
+    }
+
     /// Destroys the device, which is what a real GPU reset looks like from here.
     pub fn simulate_device_loss(&self) {
         self.device.destroy();
         let _ = self.device.poll(wgpu::PollType::Poll);
+    }
+}
+
+fn write_atomically(file: &Path, data: &[u8]) {
+    let temporary = file.with_extension("tmp");
+    let written = file
+        .parent()
+        .map_or(Ok(()), fs::create_dir_all)
+        .and_then(|()| fs::write(&temporary, data))
+        .and_then(|()| fs::rename(&temporary, file));
+    if written.is_err() {
+        let _ = fs::remove_file(&temporary);
     }
 }

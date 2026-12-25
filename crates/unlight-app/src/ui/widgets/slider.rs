@@ -1,5 +1,6 @@
-//! The Lightroom slider: label, thin track, value. Double-click resets, Alt drags finely, a
-//! wheel notch steps it and clicking the number lets you type one.
+//! The Lightroom slider: label, thin track, value. Double-click resets, Shift drags finely, a
+//! wheel notch over the track steps it, Alt held on the track shows where it acts, and
+//! clicking the number lets you type one.
 
 use crate::{
     state::edit::Step,
@@ -16,6 +17,33 @@ const GAP: f32 = 8.0;
 const THUMB_RADIUS: f32 = 5.0;
 const GRAB_DISTANCE: f32 = 7.0;
 const FINE_DRAG: f32 = 0.1;
+/// Height of the area over the track where the wheel steps the value. Everywhere else the
+/// wheel scrolls the panel.
+const WHEEL_HEIGHT: f32 = 14.0;
+/// How long after a wheel notch the smoothed remainder of it is still swallowed.
+const WHEEL_TAIL: f64 = 0.35;
+
+/// What holding Alt on a slider shows in place of the photo.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reveals {
+    /// Nothing, because the control moves the frame rather than the pixels, as geometry and
+    /// white balance do.
+    Nothing,
+    /// Where the control changes the photo, found by rendering it neutral and pushed.
+    Area,
+    /// Like `Area`, for controls whose changes are fine grained.
+    Fine,
+    /// Which channels have clipped to white.
+    Highlights,
+    /// Which channels have clipped to black.
+    Shadows,
+    /// The photo in grey, as it looks with the sharpening.
+    Luminance,
+    /// What sharpening adds or takes away around edges.
+    Halo,
+    /// Where sharpening is allowed to act.
+    SharpenMask,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Scale {
@@ -36,6 +64,7 @@ pub struct Spec {
     pub bipolar: bool,
     pub wheel_step: f32,
     pub scale: Scale,
+    pub reveals: Reveals,
 }
 
 impl Spec {
@@ -51,6 +80,7 @@ impl Spec {
             bipolar: true,
             wheel_step: 1.0,
             scale: Scale::Linear,
+            reveals: Reveals::Area,
         }
     }
 
@@ -93,6 +123,20 @@ impl Spec {
         Self { scale, ..self }
     }
 
+    pub const fn reveals(self, reveals: Reveals) -> Self {
+        Self { reveals, ..self }
+    }
+
+    /// The end of the track this control is pushed to when showing where it acts: the end
+    /// it is leaning towards, or the far end when it rests at its default.
+    pub fn pushed(&self, value: f32, default: f32) -> f32 {
+        if value < default || default >= self.max {
+            self.min
+        } else {
+            self.max
+        }
+    }
+
     fn track_position(&self, value: f32) -> f32 {
         let t = match self.scale {
             Scale::Linear => (value - self.min) / (self.max - self.min),
@@ -109,7 +153,7 @@ impl Spec {
         }
     }
 
-    fn round(&self, value: f32) -> f32 {
+    pub fn round(&self, value: f32) -> f32 {
         let factor = 10f32.powi(i32::from(self.decimals));
         ((value * factor).round() / factor).clamp(self.min, self.max)
     }
@@ -143,6 +187,9 @@ impl Spec {
 pub struct SliderResult {
     pub response: Response,
     pub change: Option<Step>,
+    /// Alt is held while the pointer has the track or the number, so the photo should show
+    /// where the control acts.
+    pub reveal: bool,
 }
 
 pub struct Slider<'a> {
@@ -151,6 +198,7 @@ pub struct Slider<'a> {
     default: f32,
     gradient: Option<&'a [Color32]>,
     tooltip: Option<&'a str>,
+    lit: bool,
 }
 
 /// Remembered while the pointer holds the thumb. `exact` keeps fine drags from being lost
@@ -166,6 +214,8 @@ struct Grip {
 struct WheelState {
     armed: Option<Id>,
     last_pointer: Option<Pos2>,
+    /// When a notch last stepped a value.
+    stepped: f64,
 }
 
 impl<'a> Slider<'a> {
@@ -176,11 +226,18 @@ impl<'a> Slider<'a> {
             default,
             gradient: None,
             tooltip: None,
+            lit: false,
         }
     }
 
     pub fn gradient(mut self, stops: &'a [Color32]) -> Self {
         self.gradient = Some(stops);
+        self
+    }
+
+    /// Picks the row out, for when something else points at it.
+    pub fn lit(mut self, lit: bool) -> Self {
+        self.lit = lit;
         self
     }
 
@@ -196,6 +253,7 @@ impl<'a> Slider<'a> {
             default,
             gradient,
             tooltip,
+            lit,
         } = self;
         let id = ui.auto_id_with(spec.name);
         let width = ui.available_width();
@@ -229,7 +287,8 @@ impl<'a> Slider<'a> {
         if let Some(step) = scrub_number(ui, &number, spec, value, track_x.span()) {
             change = Some(step);
         }
-        if let Some(step) = wheel(ui, id, row, spec, value) {
+        let wheel_area = Rect::from_center_size(track_hit.center(), vec2(track_hit.width(), WHEEL_HEIGHT));
+        if let Some(step) = wheel(ui, id, wheel_area, spec, value) {
             change = Some(step);
         }
 
@@ -240,6 +299,9 @@ impl<'a> Slider<'a> {
 
         let hovered = ui.rect_contains_pointer(row) || track.dragged();
         let painter = ui.painter();
+        if lit {
+            painter.rect_filled(row.expand2(vec2(4.0, 0.0)), 3.0, Color32::from_white_alpha(16));
+        }
         let label_color = if hovered { theme::TEXT } else { theme::TEXT_DIM };
         painter.text(
             label_rect.left_center(),
@@ -269,6 +331,8 @@ impl<'a> Slider<'a> {
         number.widget_info(|| {
             WidgetInfo::labeled(Role::Button, ui.is_enabled(), format!("{} value", spec.name))
         });
+        let reveal = ui.input(|input| input.modifiers.alt)
+            && (track.is_pointer_button_down_on() || number.dragged());
         let mut response = track;
         if let Some(text) = tooltip {
             response = response.on_hover_text(text);
@@ -276,7 +340,7 @@ impl<'a> Slider<'a> {
         if change.is_some() {
             response.mark_changed();
         }
-        SliderResult { response, change }
+        SliderResult { response, change, reveal }
     }
 }
 
@@ -303,7 +367,7 @@ fn drag_thumb(
         return None;
     }
     let pointer = track.interact_pointer_pos()?.x;
-    let fine = ui.input(|input| input.modifiers.alt);
+    let fine = ui.input(|input| input.modifiers.shift);
     let thumb = |value: f32| track_left + spec.track_position(value) * track_width;
 
     let existing = ui.data(|data| data.get_temp::<Grip>(grip_id));
@@ -336,7 +400,7 @@ fn scrub_number(ui: &Ui, number: &Response, spec: &Spec, value: &mut f32, track_
     if !number.dragged() {
         return None;
     }
-    let scale = if ui.input(|input| input.modifiers.alt) {
+    let scale = if ui.input(|input| input.modifiers.shift) {
         FINE_DRAG
     } else {
         1.0
@@ -349,15 +413,15 @@ fn scrub_number(ui: &Ui, number: &Response, spec: &Spec, value: &mut f32, track_
     )
 }
 
-/// Line-based wheels step the value, once the pointer has actually moved onto the row. That
+/// Line-based wheels step the value, once the pointer has actually moved onto the track. That
 /// way a list scrolling under a resting pointer keeps scrolling, and trackpads, which send
 /// pixel deltas, always scroll the panel.
-fn wheel(ui: &Ui, id: Id, row: Rect, spec: &Spec, value: &mut f32) -> Option<Step> {
+fn wheel(ui: &Ui, id: Id, area: Rect, spec: &Spec, value: &mut f32) -> Option<Step> {
     let store = Id::unique("slider wheel");
-    if !ui.rect_contains_pointer(row) {
+    if !ui.rect_contains_pointer(area) {
         return None;
     }
-    let pointer = ui.input(|input| input.pointer.latest_pos());
+    let (pointer, now) = ui.input(|input| (input.pointer.latest_pos(), input.time));
     let mut state = ui
         .data(|data| data.get_temp::<WheelState>(store))
         .unwrap_or_default();
@@ -365,14 +429,14 @@ fn wheel(ui: &Ui, id: Id, row: Rect, spec: &Spec, value: &mut f32) -> Option<Ste
         state = WheelState {
             armed: Some(id),
             last_pointer: pointer,
+            ..state
         };
         ui.data_mut(|data| data.insert_temp(store, state));
     }
     if state.armed != Some(id) {
         return None;
     }
-    let (ticks, fine) = ui.input_mut(|input| {
-        input.smooth_scroll_delta = Vec2::ZERO;
+    let (ticks, fine) = ui.input(|input| {
         let ticks: f32 = input
             .events
             .iter()
@@ -385,8 +449,15 @@ fn wheel(ui: &Ui, id: Id, row: Rect, spec: &Spec, value: &mut f32) -> Option<Ste
                 _ => None,
             })
             .sum();
-        (ticks, input.modifiers.alt)
+        (ticks, input.modifiers.shift)
     });
+    if ticks != 0.0 {
+        state.stepped = now;
+        ui.data_mut(|data| data.insert_temp(store, state));
+    }
+    if now - state.stepped < WHEEL_TAIL {
+        ui.input_mut(|input| input.smooth_scroll_delta = Vec2::ZERO);
+    }
     if ticks == 0.0 {
         return None;
     }

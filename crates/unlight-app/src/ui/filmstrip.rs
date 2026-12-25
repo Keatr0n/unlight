@@ -3,14 +3,17 @@
 use crate::{
     action::{Action, tip},
     darkroom::Darkroom,
+    pictures::Standing,
     state::{
         AppState,
         library::{ClickKind, title},
         transfer::count_of,
     },
     ui::{
+        dnd, photo_menu,
+        stack_badge::paint_stack_badge,
         theme,
-        top_bar::turn_items,
+        top_bar::{export_items, turn_items},
         viewport::paint_preview,
         widgets::{
             controls::divider,
@@ -22,7 +25,7 @@ use eframe::egui::{
     self, Align2, Color32, Frame, Modifiers, Panel, Rect, Role, ScrollArea, Sense, StrokeKind, Ui,
     WidgetInfo, pos2, scroll_area::ScrollBarVisibility, vec2,
 };
-use unlight_catalog::{Flag, Label, LibraryRow, PhotoStatus};
+use unlight_catalog::{Flag, Label, LibraryRow, PhotoStatus, PreviewSize};
 use unlight_recipe::Orientation;
 
 const CELL_WIDTH: f32 = 116.0;
@@ -56,8 +59,36 @@ pub fn click_kind(modifiers: Modifiers) -> ClickKind {
     }
 }
 
-/// Draws a thumbnail's flag, stars, label and any problem on top of it.
-pub fn paint_badges(ui: &Ui, cell: Rect, row: &LibraryRow) {
+/// The edit badges along the top right of a picture: crop and adjustments, with the
+/// adjustments showing when the picture isn't final. They sit left of a warning if there is
+/// one, so the two never overlap.
+fn paint_edit_badges(ui: &Ui, cell: Rect, row: &LibraryRow, darkroom: &Darkroom) {
+    let standing = darkroom.standing(row);
+    let adjusted = row.edited || row.recipe_hash.is_some() || standing != Standing::Settled;
+    if !adjusted && !row.cropped {
+        return;
+    }
+    let painter = ui.painter();
+    let mut x = cell.right() - if row.status == PhotoStatus::Available { 12.0 } else { 30.0 };
+    let mut badge = |icon: Icon, color: Color32| {
+        let area = Rect::from_center_size(pos2(x, cell.top() + 12.0), vec2(16.0, 16.0));
+        painter.circle_filled(area.center(), 9.0, Color32::from_black_alpha(205));
+        icons::paint(painter, area, icon, color);
+        x -= 20.0;
+    };
+    if row.cropped {
+        badge(Icon::Crop, theme::TEXT);
+    }
+    match standing {
+        Standing::Settled => badge(Icon::Edited, theme::TEXT),
+        Standing::Unsaved => badge(Icon::Edited, theme::ACCENT),
+        Standing::Rendering => badge(Icon::Updating, theme::TEXT_DIM),
+    }
+}
+
+/// Draws a thumbnail's flag, stars, label, edit state and any problem on top of it.
+pub fn paint_badges(ui: &Ui, cell: Rect, row: &LibraryRow, darkroom: &Darkroom) {
+    paint_edit_badges(ui, cell, row, darkroom);
     let painter = ui.painter();
     let corner = Rect::from_center_size(cell.min + vec2(10.0, 10.0), vec2(14.0, 14.0));
     match row.flag {
@@ -87,18 +118,23 @@ pub fn paint_badges(ui: &Ui, cell: Rect, row: &LibraryRow) {
 }
 
 /// Fills a thumbnail's area with its picture, or a calm placeholder while it loads.
-pub fn paint_thumbnail(ui: &Ui, area: Rect, row: &LibraryRow, darkroom: &Darkroom) {
-    if let Some(thumbnail) = darkroom.thumbnail(&row.path) {
-        paint_preview(ui, area, thumbnail, row.turned);
+/// Returns where the picture ended up, which badges belong to, or `area` if there is none.
+pub fn paint_thumbnail(ui: &Ui, area: Rect, row: &LibraryRow, darkroom: &Darkroom) -> Rect {
+    match darkroom.picture(row, PreviewSize::Grid) {
+        Some(picture) => paint_preview(ui, area, picture.texture, picture.turned),
+        None => area,
     }
 }
 
 struct CellResult {
+    drag_started: bool,
+    menu_choice: Option<photo_menu::Choice>,
     clicked: bool,
     double_clicked: bool,
     right_clicked: bool,
     wants_remove: bool,
     wants_turn: Option<Orientation>,
+    wants_export: Option<Action>,
 }
 
 fn cell(
@@ -108,9 +144,13 @@ fn cell(
     darkroom: &Darkroom,
     focused: bool,
     selected: bool,
+    state: &AppState,
 ) -> CellResult {
     let id = ui.scope_id().with(("film cell", row.variant.0));
-    let response = ui.interact(rect, id, Sense::click());
+    let response = ui.interact(rect, id, Sense::click_and_drag());
+    dnd::offer_photos(&response, || {
+        if selected { state.library.selection() } else { vec![row.variant] }
+    });
     response.widget_info(|| WidgetInfo::selected(Role::ListItem, true, selected, title(row)));
     let fill = if selected {
         theme::PANEL_RAISED
@@ -121,27 +161,37 @@ fn cell(
     };
     ui.painter().rect_filled(rect, 3.0, fill);
     let picture_area = rect.shrink(2.0);
-    paint_thumbnail(ui, picture_area, row, darkroom);
-    paint_badges(ui, picture_area, row);
+    let shown = paint_thumbnail(ui, picture_area, row, darkroom);
+    paint_badges(ui, shown, row, darkroom);
+    paint_stack_badge(ui, shown, row);
     if focused {
         ui.painter()
             .rect_stroke(rect, 3.0, (1.5, theme::HANDLE), StrokeKind::Inside);
     }
     let mut wants_remove = false;
     let mut wants_turn = None;
+    let mut menu_choice = None;
+    let mut wants_export = None;
     response.context_menu(|ui| {
         wants_turn = turn_items(ui);
+        ui.separator();
+        menu_choice = photo_menu::items(ui, state);
+        wants_export = export_items(ui, &state.export_prefs);
+        ui.separator();
         if ui.button(tip("Remove from Catalog…", Action::DeleteSelected)).clicked() {
             wants_remove = true;
             ui.close();
         }
     });
     let result = CellResult {
+        drag_started: response.drag_started() && !selected,
+        menu_choice,
         clicked: response.clicked(),
         double_clicked: response.double_clicked(),
         right_clicked: response.secondary_clicked() && !selected,
         wants_remove,
         wants_turn,
+        wants_export,
     };
     response.on_hover_text(title(row));
     result
@@ -201,6 +251,8 @@ fn strip(ui: &mut Ui, state: &mut AppState, darkroom: &mut Darkroom) {
     let mut opened = None;
     let mut wants_remove = false;
     let mut wants_turn = None;
+    let mut menu_choice = None;
+    let mut wants_export = None;
     ScrollArea::horizontal()
         .auto_shrink([false, false])
         .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
@@ -221,9 +273,9 @@ fn strip(ui: &mut Ui, state: &mut AppState, darkroom: &mut Darkroom) {
                 };
                 darkroom.show_row(row);
                 let selected = state.library.is_selected(row.variant);
-                let result = cell(ui, rect, row, darkroom, focus == Some(index), selected);
+                let result = cell(ui, rect, row, darkroom, focus == Some(index), selected, state);
                 // The menu acts on the selection, so a photo that's right-clicked has to be in it.
-                if result.clicked || result.right_clicked {
+                if result.clicked || result.right_clicked || result.drag_started {
                     clicked = Some(index);
                 }
                 if result.double_clicked {
@@ -231,6 +283,8 @@ fn strip(ui: &mut Ui, state: &mut AppState, darkroom: &mut Darkroom) {
                 }
                 wants_remove |= result.wants_remove;
                 wants_turn = result.wants_turn.or(wants_turn);
+                menu_choice = result.menu_choice.or(menu_choice);
+                wants_export = result.wants_export.or(wants_export);
             }
             if focus != last_scrolled {
                 if let Some(index) = focus {
@@ -255,5 +309,11 @@ fn strip(ui: &mut Ui, state: &mut AppState, darkroom: &mut Darkroom) {
     }
     if let Some(turn) = wants_turn {
         state.apply(Action::Turn(turn));
+    }
+    if let Some(choice) = menu_choice {
+        photo_menu::apply(state, choice);
+    }
+    if let Some(action) = wants_export {
+        state.apply(action);
     }
 }

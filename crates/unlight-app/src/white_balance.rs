@@ -86,7 +86,7 @@ pub fn pick(state: &mut AppState, live: &mut LivePhoto, point: [f32; 2]) {
                 );
             }
         }
-        None => state.notify("That spot has no colour to balance on"),
+        None => state.notify("That spot has no color to balance on"),
     }
 }
 

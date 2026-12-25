@@ -5,6 +5,7 @@ use crate::{
     app::App,
     darkroom::LivePhoto,
     renderer::PaneRequest,
+    reveal::{self, Reveal},
     state::{
         AppState, Backdrop, Compare, DecodeState, Tool,
         crop::CropGesture,
@@ -15,6 +16,7 @@ use crate::{
         guides_overlay::{self, GuideGesture, GuideInput},
         local_overlay::{self, LocalGesture, LocalInput},
         theme,
+        top_bar::export_items,
         widgets::controls::card,
     },
 };
@@ -25,6 +27,7 @@ use eframe::{
     },
     egui_wgpu::RenderState,
 };
+use unlight_catalog::PreviewSize;
 use unlight_engine::EngineError;
 use unlight_recipe::Crop;
 
@@ -41,6 +44,8 @@ pub struct ViewportMemory {
     pub output: [u32; 2],
     pub photo_rect: Option<Rect>,
     pub picking_white_balance: bool,
+    /// What stands in for the photo while Alt is held on a control, for tests and tags.
+    pub reveal_tag: Option<String>,
     crop_gesture: Option<CropGesture>,
     guide_gesture: Option<GuideGesture>,
     local_gesture: Option<LocalGesture>,
@@ -131,17 +136,19 @@ fn proof_label(state: &AppState) -> String {
 }
 
 #[derive(Clone, Copy)]
-struct LiveFrame {
+struct LiveFrame<'a> {
     plan: ViewPlan,
     image: Rect,
     panes: ([Rect; 2], usize),
     before: Option<TextureId>,
     after: TextureId,
     orientation: Orientation,
+    /// Names what stands in for the photo while a reveal is held.
+    reveal_tag: Option<&'a str>,
 }
 
 /// Paints the rendered panes for the current compare mode.
-fn paint_live(ui: &mut Ui, frame: &LiveFrame, split: &mut f32) {
+fn paint_live(ui: &mut Ui, frame: &LiveFrame<'_>, split: &mut f32) {
     let LiveFrame {
         plan,
         image,
@@ -149,7 +156,9 @@ fn paint_live(ui: &mut Ui, frame: &LiveFrame, split: &mut f32) {
         before,
         after,
         orientation,
+        reveal_tag,
     } = frame;
+    let after_tag = reveal_tag.unwrap_or("After");
     let pixels_per_point = ui.ctx().pixels_per_point();
     let painter = ui.painter();
     match (*count, *before) {
@@ -159,7 +168,7 @@ fn paint_live(ui: &mut Ui, frame: &LiveFrame, split: &mut f32) {
             painter.add(Shape::mesh(image_mesh(before, first, unit_rect(), *orientation)));
             painter.add(Shape::mesh(image_mesh(*after, second, unit_rect(), *orientation)));
             pane_tag(ui, first, "Before");
-            pane_tag(ui, second, "After");
+            pane_tag(ui, second, after_tag);
         }
         (_, Some(before)) => {
             let x = image.left() + *split * image.width();
@@ -186,10 +195,13 @@ fn paint_live(ui: &mut Ui, frame: &LiveFrame, split: &mut f32) {
             split_divider(ui, *image, x, split);
             pane_tag(ui, *image, "Before");
             let right_tag = Rect::from_min_max(pos2(x, image.top()), image.max);
-            pane_tag(ui, right_tag, "After");
+            pane_tag(ui, right_tag, after_tag);
         }
         _ => {
             painter.add(Shape::mesh(image_mesh(*after, *image, unit_rect(), *orientation)));
+            if let Some(tag) = reveal_tag {
+                pane_tag(ui, *image, tag);
+            }
         }
     }
 }
@@ -290,6 +302,34 @@ fn render(
     }
 }
 
+/// Renders what a held reveal shows. Falls back to the photo if the GPU refuses.
+fn show_reveal(
+    render_state: &RenderState,
+    renderer: &mut crate::renderer::ViewRenderer,
+    live: &mut LivePhoto,
+    state: &mut AppState,
+    request: &PaneRequest,
+    held: &Reveal,
+    ctx: &egui::Context,
+) -> Option<TextureId> {
+    match renderer.reveal(render_state, live, request, held) {
+        Ok((texture, refining)) => {
+            if refining {
+                ctx.request_repaint();
+            }
+            Some(texture)
+        }
+        Err(EngineError::DeviceLost(_)) => {
+            state.device_lost = true;
+            None
+        }
+        Err(error) => {
+            state.report_error(format!("Render failed: {error}"));
+            None
+        }
+    }
+}
+
 fn develop_live(ui: &mut Ui, app: &mut App, response: &Response, canvas: Rect, render_state: &RenderState) {
     let App {
         state,
@@ -352,6 +392,8 @@ fn develop_live(ui: &mut Ui, app: &mut App, response: &Response, canvas: Rect, r
         recipe,
         ..after_request.clone()
     });
+    let held = reveal::take(ui.ctx()).filter(|_| !cropping);
+    renderer.holding_reveal = held.is_some();
     render(
         render_state,
         renderer,
@@ -361,12 +403,19 @@ fn develop_live(ui: &mut Ui, app: &mut App, response: &Response, canvas: Rect, r
         before_request.as_ref(),
         ui.ctx(),
     );
-    let Some(after) = renderer.after_texture() else {
+    let Some(mut after) = renderer.after_texture() else {
         return;
     };
+    let reveal_tag = held.as_ref().and_then(|held| {
+        show_reveal(render_state, renderer, live, state, &after_request, held, ui.ctx()).map(|texture| {
+            after = texture;
+            held.tag(plan.scale)
+        })
+    });
 
     let image = image_rect(pane, &plan, pixels_per_point);
     viewport.photo_rect = Some(image);
+    viewport.reveal_tag.clone_from(&reveal_tag);
     let frame = LiveFrame {
         plan,
         image,
@@ -374,11 +423,12 @@ fn develop_live(ui: &mut Ui, app: &mut App, response: &Response, canvas: Rect, r
         before: before_request.as_ref().and_then(|_| renderer.before_texture()),
         after,
         orientation,
+        reveal_tag: reveal_tag.as_deref(),
     };
     let mut split = state.split;
     paint_live(ui, &frame, &mut split);
     state.split = split;
-    if state.proof.enabled {
+    if state.proof.enabled && reveal_tag.is_none() {
         pane_tag(ui, image, &proof_label(state));
     }
     pointer_input(ui, response, state, viewport, live, &frame);
@@ -513,7 +563,8 @@ fn decode_banner(ui: &mut Ui, area: Rect, message: &str, has_preview: bool) {
     });
 }
 
-fn status_toast(ui: &mut Ui, area: Rect, state: &AppState) {
+/// The message at the bottom of the photo area, with its button if it has one.
+pub(crate) fn status_toast(ui: &mut Ui, area: Rect, state: &mut AppState) {
     let Some(status) = state.status() else {
         return;
     };
@@ -521,10 +572,19 @@ fn status_toast(ui: &mut Ui, area: Rect, state: &AppState) {
         crate::state::StatusKind::Info => theme::TEXT,
         crate::state::StatusKind::Error => theme::ERROR,
     };
-    let text = status.text.clone();
+    let (text, has_action) = (status.text.clone(), status.action.is_some());
+    let mut pressed = false;
     floating_card(ui, area, Align2::CENTER_BOTTOM, vec2(0.0, -16.0), |ui| {
-        ui.label(RichText::new(text).color(color));
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(text).color(color));
+            if has_action {
+                pressed = ui.button("Show").clicked();
+            }
+        });
     });
+    if pressed {
+        state.run_status_action();
+    }
 }
 
 fn loading_note(ui: &Ui, area: Rect) {
@@ -547,6 +607,11 @@ fn backdrop_menu(response: &Response, state: &mut AppState) {
                 ui.close();
             }
         }
+        ui.separator();
+        let action = export_items(ui, &state.export_prefs);
+        if let Some(action) = action {
+            state.apply(action);
+        }
     });
 }
 
@@ -561,12 +626,13 @@ pub fn show(ui: &mut Ui, app: &mut App, render_state: Option<&RenderState>) {
     };
     ui.painter().rect_filled(area, 0.0, Color32::from_gray(level));
     app.viewport.photo_rect = None;
+    app.viewport.reveal_tag = None;
     backdrop_menu(&response, &mut app.state);
 
     let canvas = area.shrink(CANVAS_MARGIN);
     let Some(path) = app.state.focused().map(|row| row.path.clone()) else {
         empty_state(ui, area, app.state.library.count() == Some(0));
-        status_toast(ui, area, &app.state);
+        status_toast(ui, area, &mut app.state);
         return;
     };
 
@@ -574,10 +640,12 @@ pub fn show(ui: &mut Ui, app: &mut App, render_state: Option<&RenderState>) {
     match render_state {
         Some(render_state) if live => develop_live(ui, app, &response, canvas, render_state),
         _ => {
-            if let Some(preview) = app.darkroom.preview(&path) {
-                let turned = app.state.edit().map_or(Default::default(), |edit| edit.recipe.orientation);
-                let rect = paint_preview(ui, canvas, preview, turned);
-                app.viewport.photo_rect = Some(rect);
+            if let Some(row) = app.state.focused().cloned() {
+                app.darkroom.want_preview(&row);
+                if let Some(picture) = app.darkroom.picture(&row, PreviewSize::Loupe) {
+                    let rect = paint_preview(ui, canvas, picture.texture, picture.turned);
+                    app.viewport.photo_rect = Some(rect);
+                }
             }
         }
     }
@@ -589,5 +657,5 @@ pub fn show(ui: &mut Ui, app: &mut App, render_state: Option<&RenderState>) {
         DecodeState::Pending | DecodeState::Ready if !live => loading_note(ui, area),
         _ => {}
     }
-    status_toast(ui, area, &app.state);
+    status_toast(ui, area, &mut app.state);
 }

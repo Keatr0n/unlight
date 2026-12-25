@@ -84,6 +84,19 @@ pub fn write_sidecar(path: &Path, data: &XmpData) -> Result<()> {
     write_atomic(path, &merged, Durability::Synced).map_err(io_error(path))
 }
 
+/// Like [`write_sidecar`], but the existing file is only read, and the result goes to `to`.
+pub fn write_sidecar_copy(from: &Path, to: &Path, data: &XmpData) -> Result<()> {
+    let merged = match fs::read(from) {
+        Ok(existing) => merge(&existing, data),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            merge(EMPTY_DOCUMENT.as_bytes(), data)
+        }
+        Err(error) => return Err(io_error(from)(error)),
+    };
+    let merged = merged.map_err(|detail| malformed(from, detail))?;
+    write_atomic(to, &merged, Durability::Synced).map_err(io_error(to))
+}
+
 fn malformed(path: &Path, detail: String) -> Error {
     Error::MalformedXmp { path: path.to_owned(), detail }
 }
@@ -269,7 +282,9 @@ impl Parsed {
             },
             Property::Subject => self.subjects.extend_from_slice(values),
             Property::Hierarchy => self.hierarchies.extend_from_slice(values),
-            Property::Recipe => self.data.recipe = serde_json::from_str(first).ok(),
+            Property::Recipe => {
+                self.data.recipe = serde_json::from_str::<Recipe>(first).ok().map(Recipe::sanitised);
+            }
         }
     }
 
@@ -935,6 +950,15 @@ mod tests {
         )));
         assert_eq!(data.rating, Some(2));
         assert_eq!(data.recipe, None);
+    }
+
+    #[test]
+    fn a_sidecar_cannot_hand_the_export_a_crop_far_off_the_frame() {
+        let data = parsed(&document(&format!(
+            r#"<rdf:Description xmlns:xmp="{XMP_NS}" xmlns:unlight="{UNLIGHT_NS}"><unlight:Recipe>{{"crop":{{"right":1e9,"left":-5.0}}}}</unlight:Recipe></rdf:Description>"#
+        )));
+        let crop = data.recipe.expect("recipe").crop;
+        assert_eq!((crop.left, crop.right), (0.0, 1.0));
     }
 
     #[test]

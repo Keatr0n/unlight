@@ -13,6 +13,10 @@ const ENTRY_LEN: u32 = 12;
 const TAG_MAKE: u16 = 0x010F;
 const TAG_MODEL: u16 = 0x0110;
 pub(crate) const TAG_ORIENTATION: u16 = 0x0112;
+const TAG_X_RESOLUTION: u16 = 0x011A;
+const TAG_Y_RESOLUTION: u16 = 0x011B;
+const TAG_RESOLUTION_UNIT: u16 = 0x0128;
+const RESOLUTION_UNIT_INCH: u16 = 2;
 const TAG_ARTIST: u16 = 0x013B;
 const TAG_COPYRIGHT: u16 = 0x8298;
 const TAG_EXIF_DIRECTORY: u16 = 0x8769;
@@ -232,6 +236,14 @@ fn copyright_tags(main: &mut Directory, metadata: &ImageMetadata) {
     set_text(main, TAG_COPYRIGHT, metadata.copyright.as_ref());
 }
 
+fn resolution_tags(main: &mut Directory, metadata: &ImageMetadata) {
+    if let Some(ppi) = metadata.ppi.filter(|ppi| *ppi > 0) {
+        main.set(TAG_X_RESOLUTION, Value::Rational(vec![[ppi, 1]]));
+        main.set(TAG_Y_RESOLUTION, Value::Rational(vec![[ppi, 1]]));
+        main.set(TAG_RESOLUTION_UNIT, Value::Short(vec![RESOLUTION_UNIT_INCH]));
+    }
+}
+
 fn camera_tags(main: &mut Directory, metadata: &ImageMetadata) {
     set_text(main, TAG_MAKE, metadata.camera_make.as_ref());
     set_text(main, TAG_MODEL, metadata.camera_model.as_ref());
@@ -352,10 +364,14 @@ pub(crate) fn build(
     let mut tree = TiffTree::default();
     match settings.policy {
         MetadataPolicy::None => return None,
-        MetadataPolicy::CopyrightOnly => copyright_tags(&mut tree.main, metadata),
+        MetadataPolicy::CopyrightOnly => {
+            copyright_tags(&mut tree.main, metadata);
+            resolution_tags(&mut tree.main, metadata);
+        }
         MetadataPolicy::All => {
             camera_tags(&mut tree.main, metadata);
             copyright_tags(&mut tree.main, metadata);
+            resolution_tags(&mut tree.main, metadata);
             tree.exif = exif_directory(metadata, size, space);
             if let Some(position) = metadata.gps.as_ref().filter(|_| !settings.strip_location) {
                 tree.gps = gps_directory(position);
@@ -503,6 +519,21 @@ mod tests {
         assert!(fields.get_field(Tag::GPSLatitude, In::PRIMARY).is_none());
         assert!(fields.get_field(Tag::GPSVersionID, In::PRIMARY).is_none());
         assert_eq!(text(&fields, Tag::Make), "SONY");
+    }
+
+    #[test]
+    fn ppi_becomes_the_resolution_tags() {
+        let metadata = ImageMetadata {
+            ppi: Some(300),
+            ..sample()
+        };
+        let fields = read_back(&metadata, settings(MetadataPolicy::All));
+        let x = fields.get_field(Tag::XResolution, In::PRIMARY).unwrap();
+        assert!(matches!(&x.value, ExifValue::Rational(values) if values[0].num == 300 && values[0].denom == 1));
+        let unit = fields.get_field(Tag::ResolutionUnit, In::PRIMARY).unwrap();
+        assert_eq!(unit.value.get_uint(0), Some(2));
+        let without = read_back(&sample(), settings(MetadataPolicy::All));
+        assert!(without.get_field(Tag::XResolution, In::PRIMARY).is_none());
     }
 
     #[test]

@@ -464,4 +464,59 @@ mod tests {
 
         assert!(matches!(download(&store, &model), Err(Error::DownloadInProgress(_))));
     }
+
+    #[test]
+    fn a_refused_download_says_what_failed_and_a_retry_then_succeeds() {
+        let (directory, bytes) = (TempDir::new().unwrap(), content());
+        let server = TestServer::start(
+            bytes.clone(),
+            vec![Behaviour::Status(503), Behaviour::Serve],
+        );
+        let (store, model) = (store_in(&directory), model_for(&bytes, &server.url()));
+
+        let error = download(&store, &model).unwrap_err().to_string();
+        assert!(
+            error.contains(&server.url()),
+            "the message should name what failed: {error}"
+        );
+        assert_eq!(store.status(&model), ModelStatus::Missing);
+
+        assert!(
+            download(&store, &model).is_ok(),
+            "trying again must not be blocked by the failure"
+        );
+    }
+
+    #[test]
+    fn a_models_directory_that_cannot_be_written_is_reported_with_its_path() {
+        let (directory, bytes) = (TempDir::new().unwrap(), content());
+        let blocker = directory.path().join("models");
+        fs::write(&blocker, b"a file where the directory should go").unwrap();
+        let server = TestServer::start(bytes.clone(), vec![Behaviour::Serve]);
+        let (store, model) = (ModelStore::new(&blocker), model_for(&bytes, &server.url()));
+
+        let error = download(&store, &model).unwrap_err();
+
+        assert!(matches!(error, Error::Io { .. }), "{error:?}");
+        assert!(error.to_string().contains("models"), "{error}");
+        assert!(
+            server.ranges().is_empty(),
+            "nothing should be fetched when there is nowhere to put it"
+        );
+    }
+
+    #[test]
+    fn a_download_that_arrives_whole_but_wrong_is_refused_and_leaves_nothing_usable() {
+        let (directory, bytes) = (TempDir::new().unwrap(), content());
+        let tampered: Vec<u8> = bytes.iter().map(|byte| byte.wrapping_add(1)).collect();
+        let server = TestServer::start(tampered, vec![Behaviour::Serve]);
+        let (store, model) = (store_in(&directory), model_for(&bytes, &server.url()));
+
+        let result = download(&store, &model);
+
+        assert!(matches!(result, Err(Error::HashMismatch { .. })), "{result:?}");
+        assert!(!store.path(&model).exists());
+        assert!(!store.partial_path(&model).exists(), "bad bytes must not be resumed from");
+        assert_eq!(store.status(&model), ModelStatus::Missing);
+    }
 }

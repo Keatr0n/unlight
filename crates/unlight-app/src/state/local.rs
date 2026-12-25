@@ -16,6 +16,9 @@ const MAX_SPOT: f32 = 0.2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MaskKind {
+    Subject,
+    Sky,
+    Background,
     Brush,
     Linear,
     Radial,
@@ -24,7 +27,10 @@ pub enum MaskKind {
 }
 
 impl MaskKind {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 8] = [
+        Self::Subject,
+        Self::Sky,
+        Self::Background,
         Self::Brush,
         Self::Linear,
         Self::Radial,
@@ -34,16 +40,37 @@ impl MaskKind {
 
     pub fn name(self) -> &'static str {
         match self {
+            Self::Subject => "Subject",
+            Self::Sky => "Sky",
+            Self::Background => "Background",
             Self::Brush => "Brush",
-            Self::Linear => "Linear",
-            Self::Radial => "Radial",
-            Self::Luminance => "Luma",
-            Self::Colour => "Colour",
+            Self::Linear => "Linear Gradient",
+            Self::Radial => "Radial Gradient",
+            Self::Luminance => "Luminance Range",
+            Self::Colour => "Color Range",
         }
     }
 
-    fn shape(self, center: [f32; 2]) -> MaskShape {
-        match self {
+    /// Found by a model rather than drawn, so it takes a moment and can only start a mask.
+    pub fn is_ai(self) -> bool {
+        matches!(self, Self::Subject | Self::Sky | Self::Background)
+    }
+
+    /// What the kind of mask a shape is, for naming and icons.
+    pub fn of(shape: &MaskShape) -> Self {
+        match shape {
+            MaskShape::Brush { .. } => Self::Brush,
+            MaskShape::Linear { .. } => Self::Linear,
+            MaskShape::Radial { .. } => Self::Radial,
+            MaskShape::LuminanceRange { .. } => Self::Luminance,
+            MaskShape::ColorRange { .. } => Self::Colour,
+            MaskShape::Raster { .. } => Self::Subject,
+        }
+    }
+
+    fn shape(self, center: [f32; 2]) -> Option<MaskShape> {
+        Some(match self {
+            Self::Subject | Self::Sky | Self::Background => return None,
             Self::Brush => MaskShape::Brush { dabs: Vec::new() },
             Self::Linear => MaskShape::Linear {
                 start: [center[0], center[1] - 0.2],
@@ -65,7 +92,18 @@ impl MaskKind {
                 samples: Vec::new(),
                 tolerance: 0.5,
             },
-        }
+        })
+    }
+}
+
+/// The name a component shows in the panel.
+pub fn component_name(component: &MaskComponent) -> &'static str {
+    if *component == whole_frame() {
+        return "Everything";
+    }
+    match component.shape {
+        MaskShape::Raster { .. } => "Selection",
+        ref shape => MaskKind::of(shape).name(),
     }
 }
 
@@ -162,6 +200,16 @@ pub struct LocalTools {
     pub overlay: bool,
     /// The next click on the photo samples a colour for the selected mask.
     pub picking_colour: bool,
+    /// The component of the selected mask the photo's handles and the panel's controls are on.
+    pub component: Option<usize>,
+    /// The kind menu is open in the panel.
+    pub menu_open: bool,
+    /// The mask under the pointer in the panel, shown on the photo while it is.
+    pub hover_mask: Option<usize>,
+    /// A stroke or handle is being dragged, which shows the mask however the checkbox is set.
+    pub dragging: bool,
+    /// The Subject, Sky or Background last asked for, so a failure can offer to try again.
+    pub ai_kind: Option<MaskKind>,
 }
 
 fn scaled(value: f32, steps: i32, range: (f32, f32)) -> f32 {
@@ -169,7 +217,7 @@ fn scaled(value: f32, steps: i32, range: (f32, f32)) -> f32 {
 }
 
 /// Selects the whole frame: an ellipse of no size, inverted.
-fn whole_frame() -> MaskComponent {
+pub fn whole_frame() -> MaskComponent {
     let shape = MaskShape::Radial {
         center: [0.5, 0.5],
         radii: [0.0; 2],
@@ -183,21 +231,23 @@ fn whole_frame() -> MaskComponent {
     }
 }
 
+/// Flips a shape that carries its own way of being inverted. Returns whether it did.
+fn invert_shape(shape: &mut MaskShape) -> bool {
+    match shape {
+        MaskShape::Radial { inverted, .. } | MaskShape::Raster { inverted, .. } => *inverted = !*inverted,
+        MaskShape::Linear { start, end } => std::mem::swap(start, end),
+        _ => return false,
+    }
+    true
+}
+
 /// Flips what a mask selects. A single shape with a flag of its own uses that. Anything else
 /// goes the long way round: the whole frame, less everything it selected.
 pub fn invert_mask(mask: &mut Mask) {
-    if let [MaskComponent { shape, .. }] = mask.components.as_mut_slice() {
-        match shape {
-            MaskShape::Radial { inverted, .. } | MaskShape::Raster { inverted, .. } => {
-                *inverted = !*inverted;
-                return;
-            }
-            MaskShape::Linear { start, end } => {
-                std::mem::swap(start, end);
-                return;
-            }
-            _ => {}
-        }
+    if let [MaskComponent { shape, subtract: false }] = mask.components.as_mut_slice()
+        && invert_shape(shape)
+    {
+        return;
     }
     if mask.components.first() == Some(&whole_frame()) {
         mask.components.remove(0);
@@ -251,20 +301,81 @@ impl AppState {
         self.selected_mask()
     }
 
-    /// The mask to show in red, when that's switched on.
+    /// The component of the selected mask that the panel and the photo are working on.
+    pub fn current_component(&self) -> Option<usize> {
+        let count = self.current_mask()?.components.len();
+        self.local.component.filter(|index| *index < count)
+    }
+
+    /// The mask to show on the photo: the one the pointer is over in the panel, else the
+    /// selected one while it's switched on or being worked.
     pub fn overlay_mask(&self) -> Option<usize> {
-        self.selected_mask()
-            .filter(|_| self.tool == Tool::Masks && self.local.overlay)
+        if self.tool != Tool::Masks {
+            return None;
+        }
+        let count = self.edit()?.recipe.masks.len();
+        let hovered = self.local.hover_mask.filter(|index| *index < count);
+        hovered.or_else(|| {
+            self.selected_mask()
+                .filter(|_| self.local.overlay || self.local.dragging)
+        })
+    }
+
+    pub fn select_mask(&mut self, index: usize) {
+        if index < self.edit().map_or(0, |edit| edit.recipe.masks.len()) {
+            self.local.mask = Some(index);
+            self.local.component = None;
+            self.local.picking_colour = false;
+        }
+    }
+
+    pub fn select_component(&mut self, index: usize) {
+        if self.current_mask().is_some_and(|mask| index < mask.components.len()) {
+            self.local.component = Some(index);
+            self.local.picking_colour = false;
+        }
+    }
+
+    /// Esc in the Masks tool steps back one level: the menu, then the component, then the
+    /// mask. Returns whether there was something to step back from.
+    pub fn step_back_in_masks(&mut self) -> bool {
+        if self.tool != Tool::Masks {
+            return false;
+        }
+        if self.local.menu_open || self.local.mask_action != MaskAction::New {
+            self.local.menu_open = false;
+            self.local.mask_action = MaskAction::New;
+        } else if self.local.picking_colour {
+            self.local.picking_colour = false;
+        } else if self.current_component().is_some() {
+            self.local.component = None;
+        } else if self.selected_mask().is_some() {
+            self.local.mask = None;
+        } else {
+            return false;
+        }
+        true
+    }
+
+    fn fresh_name(recipe: &Recipe, base: &str) -> String {
+        let used = recipe
+            .masks
+            .iter()
+            .filter(|mask| mask.name.starts_with(base))
+            .count();
+        format!("{base} {}", used + 1)
     }
 
     pub fn add_mask(&mut self, kind: MaskKind) {
         let Some(edit) = self.edit_mut() else {
             return;
         };
-        let number = edit.recipe.masks.len() + 1;
-        let shape = kind.shape(crop_center(&edit.recipe));
+        let Some(shape) = kind.shape(crop_center(&edit.recipe)) else {
+            return;
+        };
+        let name = Self::fresh_name(&edit.recipe, kind.name());
         edit.recipe.masks.push(Mask {
-            name: format!("Mask {number}"),
+            name,
             components: vec![MaskComponent {
                 shape,
                 subtract: false,
@@ -274,6 +385,9 @@ impl AppState {
         let index = edit.recipe.masks.len() - 1;
         edit.note("Add Mask", kind.name(), Step::New);
         self.local.mask = Some(index);
+        self.local.component = Some(0);
+        self.local.menu_open = false;
+        self.local.mask_action = MaskAction::New;
         self.local.picking_colour = kind == MaskKind::Colour;
     }
 
@@ -294,10 +408,12 @@ impl AppState {
         let Some(edit) = self.edit_mut() else {
             return;
         };
-        let shape = kind.shape(crop_center(&edit.recipe));
-        edit.recipe.masks[index]
-            .components
-            .push(MaskComponent { shape, subtract });
+        let Some(shape) = kind.shape(crop_center(&edit.recipe)) else {
+            return;
+        };
+        let components = &mut edit.recipe.masks[index].components;
+        components.push(MaskComponent { shape, subtract });
+        let added = components.len() - 1;
         edit.note(
             if subtract {
                 "Subtract from Mask"
@@ -307,43 +423,186 @@ impl AppState {
             kind.name(),
             Step::New,
         );
+        self.local.component = Some(added);
+        self.local.menu_open = false;
+        self.local.mask_action = MaskAction::New;
         self.local.picking_colour = kind == MaskKind::Colour;
     }
 
     pub fn delete_mask(&mut self) {
-        let Some(index) = self.selected_mask() else {
-            return;
-        };
+        if let Some(index) = self.selected_mask() {
+            self.delete_mask_at(index);
+        }
+    }
+
+    pub fn delete_mask_at(&mut self, index: usize) {
+        let selected = self.selected_mask();
         let Some(edit) = self.edit_mut() else {
             return;
         };
+        if index >= edit.recipe.masks.len() {
+            return;
+        }
         edit.recipe.masks.remove(index);
         let left = edit.recipe.masks.len();
         edit.note("Delete Mask", "", Step::New);
-        self.local.mask = (left > 0).then(|| index.min(left - 1));
+        self.local.component = None;
+        self.local.hover_mask = None;
+        self.local.mask = match selected {
+            Some(current) if current < index => Some(current),
+            Some(current) if current > index => Some(current - 1),
+            _ => (left > 0).then(|| index.min(left - 1)),
+        };
     }
 
-    pub fn duplicate_mask(&mut self) {
-        let Some(index) = self.selected_mask() else {
-            return;
-        };
+    /// Takes one shape out of a mask, or the whole mask if it was the only one.
+    pub fn delete_component(&mut self, mask: usize, component: usize) {
         let Some(edit) = self.edit_mut() else {
             return;
         };
-        let mut copy = edit.recipe.masks[index].clone();
+        let Some(target) = edit.recipe.masks.get_mut(mask) else {
+            return;
+        };
+        if target.components.len() <= 1 {
+            self.delete_mask_at(mask);
+            return;
+        }
+        if component >= target.components.len() {
+            return;
+        }
+        target.components.remove(component);
+        edit.note("Delete Mask Component", "", Step::New);
+        self.local.component = None;
+        self.local.picking_colour = false;
+    }
+
+    pub fn duplicate_mask(&mut self) {
+        if let Some(index) = self.selected_mask() {
+            self.duplicate_mask_at(index, false);
+        }
+    }
+
+    /// A copy right after the original, which becomes the selection. Optionally the copy is
+    /// the opposite of it, as for a sky and its foreground.
+    pub fn duplicate_mask_at(&mut self, index: usize, inverted: bool) {
+        let Some(edit) = self.edit_mut() else {
+            return;
+        };
+        let Some(original) = edit.recipe.masks.get(index) else {
+            return;
+        };
+        let mut copy = original.clone();
         copy.name = format!("{} Copy", copy.name);
+        if inverted {
+            invert_mask(&mut copy);
+        }
         edit.recipe.masks.insert(index + 1, copy);
-        edit.note("Duplicate Mask", "", Step::New);
+        edit.note(
+            if inverted {
+                "Duplicate and Invert Mask"
+            } else {
+                "Duplicate Mask"
+            },
+            "",
+            Step::New,
+        );
         self.local.mask = Some(index + 1);
+        self.local.component = None;
+    }
+
+    /// Moves a mask up or down the list. The selection stays on whichever mask it was on.
+    pub fn move_mask(&mut self, index: usize, down: bool) {
+        let selected = self.selected_mask();
+        let Some(edit) = self.edit_mut() else {
+            return;
+        };
+        let other = if down { index + 1 } else { index.wrapping_sub(1) };
+        if index >= edit.recipe.masks.len() || other >= edit.recipe.masks.len() {
+            return;
+        }
+        edit.recipe.masks.swap(index, other);
+        edit.note("Reorder Mask", "", Step::New);
+        self.local.mask = match selected {
+            Some(current) if current == index => Some(other),
+            Some(current) if current == other => Some(index),
+            kept => kept,
+        };
+    }
+
+    pub fn rename_mask(&mut self, index: usize, name: &str) {
+        let name = name.trim();
+        let Some(edit) = self.edit_mut() else {
+            return;
+        };
+        let Some(mask) = edit.recipe.masks.get_mut(index) else {
+            return;
+        };
+        if name.is_empty() || mask.name == name {
+            return;
+        }
+        mask.name = name.to_owned();
+        edit.note("Rename Mask", name, Step::New);
+    }
+
+    pub fn set_mask_enabled(&mut self, index: usize, enabled: bool) {
+        let Some(edit) = self.edit_mut() else {
+            return;
+        };
+        if let Some(mask) = edit.recipe.masks.get_mut(index)
+            && mask.enabled != enabled
+        {
+            mask.enabled = enabled;
+            edit.note("Mask", if enabled { "On" } else { "Off" }, Step::New);
+        }
+    }
+
+    pub fn set_component_subtract(&mut self, mask: usize, component: usize, subtract: bool) {
+        let Some(edit) = self.edit_mut() else {
+            return;
+        };
+        if let Some(part) = edit
+            .recipe
+            .masks
+            .get_mut(mask)
+            .and_then(|mask| mask.components.get_mut(component))
+            && part.subtract != subtract
+        {
+            part.subtract = subtract;
+            edit.note(if subtract { "Subtract Component" } else { "Add Component" }, "", Step::New);
+        }
+    }
+
+    /// Flips what one shape selects, for those with a way to say so.
+    pub fn invert_component(&mut self, mask: usize, component: usize) {
+        let Some(edit) = self.edit_mut() else {
+            return;
+        };
+        let Some(part) = edit
+            .recipe
+            .masks
+            .get_mut(mask)
+            .and_then(|mask| mask.components.get_mut(component))
+        else {
+            return;
+        };
+        if invert_shape(&mut part.shape) {
+            edit.note("Invert Mask Component", "", Step::New);
+        }
     }
 
     pub fn invert_current_mask(&mut self) {
-        let Some(index) = self.selected_mask() else {
-            return;
-        };
-        if let Some(edit) = self.edit_mut() {
-            invert_mask(&mut edit.recipe.masks[index]);
+        if let Some(index) = self.selected_mask() {
+            self.invert_mask_at(index);
+        }
+    }
+
+    pub fn invert_mask_at(&mut self, index: usize) {
+        if let Some(edit) = self.edit_mut()
+            && let Some(mask) = edit.recipe.masks.get_mut(index)
+        {
+            invert_mask(mask);
             edit.note("Invert Mask", "", Step::New);
+            self.local.component = None;
         }
     }
 
@@ -360,7 +619,7 @@ impl AppState {
             });
             if let Some(samples) = samples {
                 samples.push(colour);
-                edit.note("Sample Colour", "", Step::New);
+                edit.note("Sample Color", "", Step::New);
             }
         }
         self.local.picking_colour = false;
@@ -442,7 +701,10 @@ impl AppState {
         }
         match self.tool {
             Tool::None => self.ask_to_remove_selection(),
-            Tool::Masks => self.delete_mask(),
+            Tool::Masks => match (self.selected_mask(), self.current_component()) {
+                (Some(mask), Some(component)) => self.delete_component(mask, component),
+                _ => self.delete_mask(),
+            },
             Tool::Heal => {
                 if let Some(index) = spot {
                     self.delete_spot(index);
@@ -518,7 +780,7 @@ mod tests {
     fn inverting_a_radial_flips_its_flag() {
         let mut mask = Mask::default();
         mask.components.push(MaskComponent {
-            shape: MaskKind::Radial.shape([0.5; 2]),
+            shape: MaskKind::Radial.shape([0.5; 2]).unwrap(),
             subtract: false,
         });
         invert_mask(&mut mask);
@@ -542,7 +804,7 @@ mod tests {
     #[test]
     fn inverting_keeps_a_subtraction_as_an_addition() {
         let mut mask = brushed();
-        let shape = MaskKind::Radial.shape([0.5; 2]);
+        let shape = MaskKind::Radial.shape([0.5; 2]).unwrap();
         mask.components.push(MaskComponent {
             shape,
             subtract: true,
@@ -550,6 +812,39 @@ mod tests {
         invert_mask(&mut mask);
         assert!(mask.components[1].subtract);
         assert!(!mask.components[2].subtract);
+    }
+
+    #[test]
+    fn inverting_twice_gives_back_a_mask_of_several_shapes() {
+        let mut mask = brushed();
+        for (kind, subtract) in [(MaskKind::Radial, true), (MaskKind::Linear, false)] {
+            let shape = kind.shape([0.5; 2]).unwrap();
+            mask.components.push(MaskComponent { shape, subtract });
+        }
+        let original = mask.clone();
+        invert_mask(&mut mask);
+        assert_eq!(mask.components[0], whole_frame());
+        assert_eq!(mask.components.len(), 4);
+        assert!(!mask.components[2].subtract, "what was taken away is selected again");
+        invert_mask(&mut mask);
+        assert_eq!(mask, original);
+    }
+
+    #[test]
+    fn inverting_a_lone_subtraction_goes_the_long_way() {
+        let shape = MaskKind::Radial.shape([0.5; 2]).unwrap();
+        let mut mask = Mask { components: vec![MaskComponent { shape, subtract: true }], ..Mask::default() };
+        invert_mask(&mut mask);
+        assert_eq!(mask.components.len(), 2);
+        assert!(!mask.components[1].subtract);
+    }
+
+    #[test]
+    fn components_are_named_for_what_they_do() {
+        let frame = whole_frame();
+        assert_eq!(component_name(&frame), "Everything");
+        let radial = MaskComponent { shape: MaskKind::Radial.shape([0.5; 2]).unwrap(), subtract: false };
+        assert_eq!(component_name(&radial), "Radial Gradient");
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //! `nix flake check` needs neither hardware nor sample files.
 
 use unlight_engine::{
-    Engine, EngineError, ExportOptions, FaultInjection, GpuContext, Precision, SchedulerConfig,
+    Engine, EngineError, ExportEngine, ExportOptions, FaultInjection, GpuContext, Precision, SchedulerConfig,
     Session, ViewRequest, export,
 };
 use unlight_raw::{Cfa, ColorData, Metadata, Opcode, GainMap, Opcodes, RawImage};
@@ -317,6 +317,38 @@ fn export_survives_a_lost_device_and_matches_a_clean_run() {
 }
 
 #[test]
+fn a_kept_engine_renders_like_a_fresh_one_photo_after_photo() {
+    let raw = mosaic(bayer(), 512, 384, 64.0, 16383.0, detailed_scene);
+    let options = options(fixed_tiles(128));
+    let fresh = export(&raw, &Recipe::default(), &options).unwrap();
+    let mut engine = ExportEngine::new();
+    for _ in 0..3 {
+        let again = engine.render(&raw, &Recipe::default(), &options, None, None).unwrap();
+        assert_identical(&fresh, &again);
+    }
+}
+
+#[test]
+fn a_kept_engine_gets_a_new_device_after_a_loss_and_carries_on() {
+    let raw = mosaic(bayer(), 512, 384, 64.0, 16383.0, detailed_scene);
+    let clean = options(fixed_tiles(128));
+    let faulty = ExportOptions { fault: FaultInjection::LoseDeviceOnceAfter(2), ..clean };
+    let mut engine = ExportEngine::new();
+    let first = engine.render(&raw, &Recipe::default(), &faulty, None, None).unwrap();
+    let second = engine.render(&raw, &Recipe::default(), &clean, None, None).unwrap();
+    assert_eq!((first.device_losses, second.device_losses), (1, 0));
+    assert_identical(&first, &second);
+}
+
+#[test]
+fn a_cancelled_render_stops_with_nothing_to_show() {
+    let raw = mosaic(bayer(), 256, 192, 64.0, 16383.0, detailed_scene);
+    let cancel = std::sync::atomic::AtomicBool::new(true);
+    let result = ExportEngine::new().render(&raw, &Recipe::default(), &options(fixed_tiles(64)), None, Some(&cancel));
+    assert!(matches!(result, Err(EngineError::Cancelled)), "{result:?}");
+}
+
+#[test]
 fn export_gives_up_after_repeated_device_loss() {
     let raw = mosaic(bayer(), 256, 192, 64.0, 16383.0, detailed_scene);
     let result = export(
@@ -373,4 +405,79 @@ fn oversized_images_are_refused_cleanly() {
     raw.width = engine.ctx.device.limits().max_texture_dimension_2d;
     let result = engine.load(&raw, SchedulerConfig::BACKGROUND);
     assert!(matches!(result, Err(EngineError::ImageTooLarge { .. })));
+}
+
+#[test]
+fn renders_queued_back_to_back_match_renders_that_waited() {
+    let raw = mosaic(bayer(), 256, 192, 64.0, 16383.0, detailed_scene);
+    let engine = Engine::new(ctx(), Precision::F16).unwrap();
+    let mut session = Session::open(engine, &raw, &Recipe::default()).unwrap();
+    let mut bright = Recipe::default();
+    bright.basic.exposure = 1.5;
+    bright.basic.contrast = 40.0;
+    let mut dark = Recipe::default();
+    dark.basic.exposure = -1.5;
+    dark.basic.saturation = -60.0;
+    let request = ViewRequest::default();
+    let (first, second, third) = (
+        session.view_target(160, 120),
+        session.view_target(160, 120),
+        session.view_target(96, 72),
+    );
+
+    let waited = |session: &mut Session, recipe: &Recipe, target| {
+        session.render(recipe, &request, target, None).unwrap();
+        session.read_view(target).unwrap()
+    };
+    let expected = [waited(&mut session, &bright, &first), waited(&mut session, &dark, &second), waited(&mut session, &bright, &third)];
+
+    for round in 0..5 {
+        session.begin_frame().unwrap();
+        session.render_queued(&bright, &request, &first).unwrap();
+        session.render_queued(&dark, &request, &second).unwrap();
+        let histogram = session.histogram_queued(&second).unwrap();
+        session.render_queued(&bright, &request, &third).unwrap();
+        assert_eq!(session.read_view(&first).unwrap(), expected[0], "round {round}");
+        assert_eq!(session.read_view(&second).unwrap(), expected[1], "round {round}");
+        assert_eq!(session.read_view(&third).unwrap(), expected[2], "round {round}");
+        session.engine.ctx.wait().unwrap();
+        let bins = histogram.poll(&session.engine.ctx).unwrap().expect("counted");
+        assert_eq!(bins, session.histogram(&second).unwrap(), "round {round}");
+    }
+}
+
+#[test]
+fn a_corrupt_or_foreign_pipeline_cache_file_is_replaced_not_trusted() {
+    let dir = std::env::temp_dir().join(format!("unlight-pipeline-cache-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("pipelines.bin");
+    let raw = mosaic(bayer(), 128, 96, 64.0, 16383.0, detailed_scene);
+
+    std::fs::write(&file, b"this was never a pipeline cache").unwrap();
+    let context = GpuContext::with_pipeline_cache(file.clone()).unwrap();
+    let engine = Engine::new(context.clone(), Precision::F16).unwrap();
+    let mut session = Session::open(engine, &raw, &Recipe::default()).unwrap();
+    let target = session.view_target(64, 48);
+    session.render(&Recipe::default(), &ViewRequest::default(), &target, None).unwrap();
+    let first = session.read_view(&target).unwrap();
+    // Adapters without a driver cache leave the file as it was; the rest replace the junk.
+    if std::fs::read(&file).unwrap() != b"this was never a pipeline cache" {
+        let second_context = GpuContext::with_pipeline_cache(file.clone()).unwrap();
+        let engine = Engine::new(second_context, Precision::F16).unwrap();
+        let mut again = Session::open(engine, &raw, &Recipe::default()).unwrap();
+        let target = again.view_target(64, 48);
+        again.render(&Recipe::default(), &ViewRequest::default(), &target, None).unwrap();
+        assert_eq!(again.read_view(&target).unwrap(), first);
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn engines_on_one_device_share_their_compiled_pipelines() {
+    let context = ctx();
+    let first = Engine::new(context.clone(), Precision::F16).unwrap();
+    let started = std::time::Instant::now();
+    let second = Engine::new(context.clone(), Precision::F16).unwrap();
+    assert!(started.elapsed() < Duration::from_millis(250), "{:?}", started.elapsed());
+    assert!(first.shares_pipelines_with(&second));
 }

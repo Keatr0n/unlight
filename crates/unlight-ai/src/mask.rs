@@ -13,6 +13,7 @@ use std::{
     io::{BufReader, BufWriter},
     path::{Path, PathBuf},
     process,
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 const ID_LENGTH: usize = 64;
@@ -106,7 +107,10 @@ impl MaskStore {
             return Ok(id);
         }
         fs::create_dir_all(&self.root).map_err(io_error(&self.root))?;
-        let partial = self.root.join(format!("{id}.{}.tmp", process::id()));
+        // Two saves of one mask at once, which is what two windows or two tests do, must not
+        // share a partial file, or whichever finishes second finds it already gone.
+        static SAVES: AtomicU64 = AtomicU64::new(0);
+        let partial = self.root.join(format!("{id}.{}.{}.tmp", process::id(), SAVES.fetch_add(1, Ordering::Relaxed)));
         let written = mask.write_png(&partial).and_then(|()| fs::rename(&partial, &path).map_err(io_error(&path)));
         if written.is_err() {
             let _ = fs::remove_file(&partial);
@@ -150,6 +154,20 @@ mod tests {
         assert_eq!(first, second);
         assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
         assert!(store.path(&first).unwrap().exists());
+    }
+
+    #[test]
+    fn saving_one_mask_from_several_threads_at_once_never_fails() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = MaskStore::new(directory.path());
+        let mask = MaskRaster::from_unit(512, 512, &vec![0.5; 512 * 512]);
+        std::thread::scope(|scope| {
+            let saves: Vec<_> = (0..8).map(|_| scope.spawn(|| store.save(&mask))).collect();
+            for save in saves {
+                assert!(save.join().unwrap().is_ok());
+            }
+        });
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1, "no partial files are left");
     }
 
     #[test]

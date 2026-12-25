@@ -91,6 +91,23 @@ pub(crate) fn keyword_paths(conn: &Connection, variant: VariantId) -> Result<Vec
     Ok(paths)
 }
 
+/// Sidecars carry keywords, so whatever a keyword or its descendants tag has to be rewritten.
+fn mark_tagged_dirty(tx: &Transaction, keyword: KeywordId) -> Result<()> {
+    let mut statement = tx.prepare(
+        "WITH RECURSIVE tree(id) AS (
+             SELECT ?1 UNION SELECT k.id FROM keywords k JOIN tree ON k.parent_id = tree.id
+         )
+         SELECT DISTINCT variant_id FROM variant_keywords WHERE keyword_id IN (SELECT id FROM tree)",
+    )?;
+    let tagged: Vec<VariantId> =
+        statement.query_map([keyword], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
+    drop(statement);
+    for variant in tagged {
+        mark_sidecar_dirty(tx, variant)?;
+    }
+    Ok(())
+}
+
 impl Catalog {
     /// Finds or creates a keyword under `parent`.
     pub fn create_keyword(&self, parent: Option<KeywordId>, name: &str) -> Result<KeywordId> {
@@ -155,6 +172,7 @@ impl Catalog {
 
     pub fn rename_keyword(&self, keyword: KeywordId, name: &str) -> Result<()> {
         self.write(|tx| {
+            mark_tagged_dirty(tx, keyword)?;
             let changed =
                 tx.execute("UPDATE keywords SET name = ?2 WHERE id = ?1", params![keyword, name])?;
             if changed == 0 {
@@ -167,8 +185,44 @@ impl Catalog {
     /// Deletes a keyword and everything below it.
     pub fn delete_keyword(&self, keyword: KeywordId) -> Result<()> {
         self.write(|tx| {
+            mark_tagged_dirty(tx, keyword)?;
             tx.execute("DELETE FROM keywords WHERE id = ?1", [keyword])?;
             Ok(())
+        })
+    }
+
+    /// Moves everything tagged `from` over to `into` and removes `from`. A keyword with
+    /// children can't be merged, since their names might collide.
+    pub fn merge_keyword(&self, from: KeywordId, into: KeywordId) -> Result<()> {
+        self.write(|tx| {
+            let children: i64 = tx.query_row(
+                "SELECT count(*) FROM keywords WHERE parent_id = ?1",
+                [from],
+                |row| row.get(0),
+            )?;
+            if from == into || children > 0 {
+                return Err(Error::KeywordNotMergeable);
+            }
+            mark_tagged_dirty(tx, from)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO variant_keywords (variant_id, keyword_id)
+                 SELECT variant_id, ?2 FROM variant_keywords WHERE keyword_id = ?1",
+                params![from, into],
+            )?;
+            tx.execute("DELETE FROM keywords WHERE id = ?1", [from])?;
+            Ok(())
+        })
+    }
+
+    /// How many variants carry each keyword directly.
+    pub fn keyword_counts(&self) -> Result<std::collections::HashMap<KeywordId, u64>> {
+        self.read(|conn| {
+            let mut statement = conn.prepare_cached(
+                "SELECT keyword_id, count(*) FROM variant_keywords GROUP BY keyword_id",
+            )?;
+            let rows = statement
+                .query_map([], |row| Ok((row.get(0)?, row.get::<_, i64>(1)? as u64)))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
         })
     }
 }

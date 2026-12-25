@@ -1,10 +1,10 @@
-//! The import and export dialogs' state. The work itself happens on workers; this is what the
-//! dialogs show and what their buttons ask for.
+//! The import dialog's state, and the export formats on offer. The work itself happens on
+//! workers; this is what the dialogs show and what their buttons ask for.
 
 use std::path::PathBuf;
 use unlight_catalog::{ScanProgress, ScanReport};
 use unlight_output::{
-    AvifDepth, AvifSettings, BitDepth, ChromaSubsampling, ExportPreset, ExportSettings, FormatSettings,
+    AvifDepth, AvifSettings, BitDepth, ChromaSubsampling, FormatSettings,
     JpegEffort, JpegSettings, JxlMode, JxlSettings, PngSettings, TiffCompression, TiffSettings,
 };
 
@@ -151,73 +151,11 @@ impl ExportFormat {
     }
 }
 
-/// The export dialog's choices.
-pub struct ExportForm {
-    pub presets: Vec<ExportPreset>,
-    pub preset: usize,
-    pub settings: ExportSettings,
-    pub directory: String,
-}
-
-impl ExportForm {
-    pub fn new(directory: String) -> Option<Self> {
-        let presets = ExportPreset::builtin();
-        let settings = presets.first()?.settings.clone();
-        Some(Self {
-            presets,
-            preset: 0,
-            settings,
-            directory,
-        })
-    }
-
-    pub fn choose_preset(&mut self, index: usize) {
-        if let Some(preset) = self.presets.get(index) {
-            self.preset = index;
-            self.settings = preset.settings.clone();
-        }
-    }
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ExportFailure {
-    pub name: String,
-    pub message: String,
-}
-
-/// A batch export under way or just finished.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ExportRun {
-    pub total: usize,
-    pub done: usize,
-    pub skipped: usize,
-    pub current: String,
-    pub failures: Vec<ExportFailure>,
-    pub finished: bool,
-    pub cancelled: bool,
-}
-
-impl ExportRun {
-    pub fn summary(&self) -> String {
-        let written = self.done.saturating_sub(self.skipped + self.failures.len());
-        let mut text = format!("{written} of {} exported", self.total);
-        if self.skipped > 0 {
-            text.push_str(&format!(", {} skipped", self.skipped));
-        }
-        if !self.failures.is_empty() {
-            text.push_str(&format!(", {} failed", self.failures.len()));
-        }
-        if self.cancelled {
-            text.push_str(", cancelled");
-        }
-        text
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use unlight_catalog::ScanPhase;
+    use unlight_output::ExportSettings;
 
     #[test]
     fn progress_has_a_fraction_only_once_the_total_is_known() {
@@ -267,24 +205,14 @@ mod tests {
     }
 
     #[test]
-    fn the_summary_separates_failures_from_files_written() {
-        let run = ExportRun {
-            total: 4,
-            done: 4,
-            skipped: 1,
-            failures: vec![ExportFailure::default()],
-            ..ExportRun::default()
-        };
-        assert_eq!(run.summary(), "2 of 4 exported, 1 skipped, 1 failed");
-    }
-
-    #[test]
     fn every_format_starts_from_valid_settings() {
-        let mut form = ExportForm::new(String::new()).unwrap();
         for (format, _) in ExportFormat::ALL {
-            form.settings.format = format.default_settings();
-            assert!(form.settings.validate().is_ok(), "{format:?}");
-            assert_eq!(ExportFormat::of(&form.settings.format), format);
+            let settings = ExportSettings {
+                format: format.default_settings(),
+                ..ExportSettings::default()
+            };
+            assert!(settings.validate().is_ok(), "{format:?}");
+            assert_eq!(ExportFormat::of(&settings.format), format);
         }
     }
 
@@ -292,13 +220,5 @@ mod tests {
     fn counts_agree_with_their_noun() {
         assert_eq!(count_of(1, "photo", "photos"), "1 photo");
         assert_eq!(count_of(2, "photo", "photos"), "2 photos");
-    }
-
-    #[test]
-    fn choosing_a_preset_takes_its_settings() {
-        let mut form = ExportForm::new(String::new()).unwrap();
-        form.choose_preset(1);
-        assert_eq!(form.preset, 1);
-        assert_eq!(form.settings, form.presets[1].settings);
     }
 }

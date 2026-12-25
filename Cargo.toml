@@ -12,6 +12,7 @@ publish = false
 unlight-ai = { path = "crates/unlight-ai" }
 unlight-catalog = { path = "crates/unlight-catalog" }
 unlight-color = { path = "crates/unlight-color" }
+unlight-deliver = { path = "crates/unlight-deliver" }
 unlight-engine = { path = "crates/unlight-engine" }
 unlight-lens = { path = "crates/unlight-lens" }
 unlight-lensfun-sys = { path = "crates/unlight-lensfun-sys" }

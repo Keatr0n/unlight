@@ -19,6 +19,12 @@ pub enum Error {
     SchemaTooNew { found: u32, supported: u32 },
     #[error("{kind} {id} is not in the catalog")]
     NotFound { kind: &'static str, id: i64 },
+    #[error("photos can only be added to a collection that isn't a set or a smart collection")]
+    NotManual,
+    #[error("a collection can't go inside itself, or inside something that isn't a set")]
+    BadParent,
+    #[error("a keyword with children, or a keyword into itself, can't be merged")]
+    KeywordNotMergeable,
     #[error("a rating runs 0 to 5, got {0}")]
     InvalidRating(u8),
     #[error("the master variant can't be deleted, remove the photo instead")]

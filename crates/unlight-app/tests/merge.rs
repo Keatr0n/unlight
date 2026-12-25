@@ -10,7 +10,8 @@ use unlight_app::{
     action::Action,
     app::App,
     export::{ExportEvent, ExportJob, Exporter},
-    state::{Dialog, transfer::ExportForm},
+    export_plan::{ExportPlan, Location},
+    state::Dialog,
 };
 use unlight_merge::Deghost;
 use unlight_raw::{MergeKind, merged};
@@ -117,8 +118,11 @@ fn an_hdr_merge_lands_in_the_catalog_selected_and_editable() {
     let output = harness.fixture.dir.path().join("exports");
     let job = ExportJob {
         variants: vec![variant],
-        settings: ExportForm::new(output.display().to_string()).unwrap().settings,
-        directory: output.clone(),
+        settings: unlight_output::ExportSettings::default(),
+        plan: ExportPlan {
+            location: Location { folder: output.display().to_string(), ..Location::default() },
+            ..ExportPlan::default()
+        },
     };
     let catalog = harness.state().store.catalog.clone();
     let exporter = Exporter::start(catalog, job, Arc::new(|| {})).unwrap();

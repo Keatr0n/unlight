@@ -19,13 +19,13 @@ ai = ["dep:unlight-ai"]
 [dependencies]
 unlight-ai = { workspace = true, optional = true }
 unlight-color.workspace = true
+unlight-deliver.workspace = true
 unlight-engine.workspace = true
 unlight-merge.workspace = true
 unlight-output.workspace = true
 unlight-raw.workspace = true
 unlight-recipe.workspace = true
 anyhow.workspace = true
-chrono.workspace = true
 clap.workspace = true
 png.workspace = true
 serde_json.workspace = true

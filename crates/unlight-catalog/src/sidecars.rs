@@ -1,5 +1,5 @@
 use crate::{
-    Catalog, Label, PhotoId, Result,
+    Catalog, Label, PhotoId, Result, VariantId,
     error::io_error,
     keywords::{keyword_paths, replace_keywords},
     model::FileStamp,
@@ -8,7 +8,7 @@ use crate::{
         commit_step, current_recipe_json, master_variant, recipe_json, set_flag, set_label,
         set_rating,
     },
-    xmp::{XmpData, read_sidecar, sidecar_path, write_sidecar},
+    xmp::{XmpData, read_sidecar, sidecar_path, write_sidecar, write_sidecar_copy},
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use std::{
@@ -23,7 +23,10 @@ fn file_stamp(path: &Path) -> Result<FileStamp> {
 }
 
 fn sidecar_contents(conn: &Connection, photo: PhotoId) -> Result<XmpData> {
-    let variant = master_variant(conn, photo)?;
+    variant_contents(conn, master_variant(conn, photo)?)
+}
+
+fn variant_contents(conn: &Connection, variant: VariantId) -> Result<XmpData> {
     let (rating, flag, label) = conn
         .prepare_cached("SELECT rating, flag, label FROM variants WHERE id = ?1")?
         .query_row([variant], |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, Label>(2)?)))?;
@@ -104,6 +107,20 @@ impl Catalog {
             record_synced(tx, photo, file_stamp(&path)?)?;
             Ok(path)
         })
+    }
+
+    /// Writes a sidecar for one variant to `destination`, and nowhere else. Whatever the
+    /// photo's own sidecar holds that Unlight doesn't own comes along, but that file is only
+    /// read: it isn't touched, and the catalog's idea of whether it is in sync doesn't change.
+    /// For exports, which must never write beside the source.
+    pub fn write_sidecar_copy(&self, variant: VariantId, destination: &Path) -> Result<()> {
+        let (raw, data) = self.read(|conn| {
+            let photo: PhotoId = conn
+                .prepare_cached("SELECT photo_id FROM variants WHERE id = ?1")?
+                .query_row([variant], |row| row.get(0))?;
+            Ok((load_photo(conn, photo)?.path, variant_contents(conn, variant)?))
+        })?;
+        write_sidecar_copy(&sidecar_path(&raw), destination, &data)
     }
 
     /// Replaces the master variant's metadata with the photo's sidecar. The file wins any

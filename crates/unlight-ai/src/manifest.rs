@@ -37,6 +37,14 @@ pub struct RestorationSpec {
     pub tile: u32,
     /// How far neighbouring tiles share pixels, so their joins can be blended away.
     pub overlap: u32,
+    /// How many tiles may run at once, each in a session of its own. Only worth it for a model
+    /// small enough that its tiles don't use every core on their own.
+    #[serde(default = "one")]
+    pub lanes: usize,
+}
+
+fn one() -> usize {
+    1
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -85,6 +93,14 @@ impl Model {
 
     fn wrong_network(&self) -> Error {
         Error::Manifest(format!("{} can't do this job", self.name))
+    }
+
+    /// How many sessions to load for this model.
+    pub(crate) fn lanes(&self) -> usize {
+        match &self.network {
+            Network::Restoration(spec) => spec.lanes,
+            Network::Segmentation(_) => 1,
+        }
     }
 
     pub fn size_in_megabytes(&self) -> u64 {
@@ -145,8 +161,13 @@ impl Manifest {
             .ok_or_else(|| Error::UnknownModel(name.to_owned()))
     }
 
+    /// The model to use for a task. When several do it, the first listed is the default.
     pub fn for_task(&self, task: Task) -> Option<&Model> {
         self.models.iter().find(|model| model.task == task)
+    }
+
+    pub fn all_for_task(&self, task: Task) -> impl Iterator<Item = &Model> {
+        self.models.iter().filter(move |model| model.task == task)
     }
 }
 
@@ -186,6 +207,32 @@ mod tests {
         assert!(manifest.for_task(Task::Subject).is_some());
         assert!(manifest.for_task(Task::Sky).is_some());
         assert!(manifest.for_task(Task::Denoise).is_some());
+    }
+
+    #[test]
+    fn denoise_offers_the_fast_model_first_and_the_best_after_it() {
+        let manifest = Manifest::bundled().unwrap();
+        let names: Vec<&str> = manifest
+            .all_for_task(Task::Denoise)
+            .map(|model| model.name.as_str())
+            .collect();
+        assert_eq!(names, ["nafnet-sidd-fast", "nafnet-sidd"]);
+        let fast = manifest
+            .find("nafnet-sidd-fast")
+            .unwrap()
+            .restoration()
+            .unwrap();
+        assert_eq!((fast.tile, fast.lanes), (256, 2));
+        assert_eq!(
+            manifest
+                .find("nafnet-sidd")
+                .unwrap()
+                .restoration()
+                .unwrap()
+                .lanes,
+            1,
+            "lanes default to one"
+        );
     }
 
     #[test]

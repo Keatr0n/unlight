@@ -1,0 +1,21 @@
+[package]
+name = "unlight-deliver"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+unlight-engine.workspace = true
+unlight-output.workspace = true
+unlight-raw.workspace = true
+unlight-recipe.workspace = true
+chrono.workspace = true
+rayon.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -30,7 +30,7 @@ impl PartialRecipe {
     pub fn apply_to(&self, recipe: &Recipe) -> Result<Recipe> {
         let mut merged = recipe_object(recipe)?;
         overlay(&mut merged, &self.0);
-        Ok(serde_json::from_value(Value::Object(merged))?)
+        Ok(serde_json::from_value::<Recipe>(Value::Object(merged))?.sanitised())
     }
 }
 

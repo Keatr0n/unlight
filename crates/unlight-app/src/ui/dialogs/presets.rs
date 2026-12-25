@@ -11,7 +11,7 @@ use crate::{
     ui::{theme, widgets::controls::note},
 };
 use eframe::egui::Ui;
-use unlight_catalog::PresetId;
+use unlight_catalog::{CollectionId, PresetId};
 
 pub(super) fn save_preset(ui: &mut Ui, state: &mut AppState, mut name: String, mut group: String) {
     ui.set_width(WIDTH);
@@ -82,5 +82,25 @@ pub(super) fn new_collection(ui: &mut Ui, state: &mut AppState, mut name: String
     }
     if changed {
         state.dialog = Some(Dialog::NewCollection { name });
+    }
+}
+
+pub(super) fn new_set(ui: &mut Ui, state: &mut AppState, mut name: String, parent: Option<CollectionId>) {
+    ui.set_width(WIDTH);
+    title(ui, WIDTH, "New Collection Set");
+    let changed = labelled_field(ui, "Name", &mut name, WIDTH);
+    note(ui, "A set holds collections and other sets, and has no photos of its own.");
+    ui.add_space(theme::GRID * 3.0);
+    match button_row(ui, WIDTH, &[("Cancel", false), ("Create", true)]) {
+        Some(0) => state.apply(Action::Cancel),
+        Some(1) if !name.trim().is_empty() => {
+            state.writes.push(Write::NewCollection { name: name.trim().to_owned(), parent, is_set: true });
+            state.dialog = None;
+            return;
+        }
+        _ => {}
+    }
+    if changed {
+        state.dialog = Some(Dialog::NewSet { name, parent });
     }
 }

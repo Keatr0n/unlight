@@ -30,12 +30,12 @@ fn tone(value: f32) -> f32 {
     SHOULDER + (1.0 - SHOULDER) * over / (1.0 + over)
 }
 
-fn rendered(merged: &Merged, image: &Image) -> Vec<u8> {
+fn rendered(merged: &Merged, image: &Image, exposure: f32) -> Vec<u8> {
     let profile = CameraProfile::new(&merged.color);
     let to_prophoto = profile.camera_to_prophoto(&merged.neutral);
     let to_srgb = prophoto_to_srgb();
     let neutral = merged.neutral;
-    let gain = 2f32.powf(merged.color.baseline_exposure);
+    let gain = 2f32.powf(merged.color.baseline_exposure) * exposure;
     image
         .pixels
         .par_iter()
@@ -47,9 +47,15 @@ fn rendered(merged: &Merged, image: &Image) -> Vec<u8> {
         .collect()
 }
 
+/// The picture as 8-bit sRGB, plainly toned, brightened by `exposure`. For showing a stretch of
+/// a photo before it has been through the engine.
+pub fn render_srgb8(merged: &Merged, exposure: f32) -> Vec<u8> {
+    rendered(merged, &merged.image, exposure)
+}
+
 pub(crate) fn preview_jpeg(merged: &Merged) -> Vec<u8> {
     let small = merged.image.fitted(LONG_EDGE);
-    let pixels = rendered(merged, &small);
+    let pixels = rendered(merged, &small, 1.0);
     let mut bytes = Vec::new();
     let encoded = Encoder::new(&mut bytes, QUALITY).encode(
         &pixels,

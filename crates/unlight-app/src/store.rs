@@ -4,7 +4,7 @@
 
 use crate::{
     action::turn_label,
-    state::{CatalogLists, library::PageRequest, write::Write},
+    state::{CatalogCounts, CatalogLists, library::PageRequest, write::Write},
 };
 use anyhow::{Context, Result};
 use std::{
@@ -19,7 +19,7 @@ use std::{
     time::{Duration, Instant},
 };
 use unlight_catalog::{
-    CancelToken, Catalog, Filter, LibraryRow, Page, PreviewCache, ScanProgress, ScanReport, Snapshot, Sort,
+    CancelToken, Catalog, CollectionId, Filter, Flag, LibraryRow, PhotoStatus, Page, PreviewCache, ScanProgress, ScanReport, Snapshot, Sort,
     VariantId,
 };
 use unlight_recipe::Orientation;
@@ -28,6 +28,8 @@ const SCAN_PROGRESS_INTERVAL: Duration = Duration::from_millis(40);
 /// Pause between sidecars, so a burst of them leaves the catalog free for edits.
 const SIDECAR_GAP: Duration = Duration::from_millis(15);
 const SELECT_ALL_PAGE: u64 = 4096;
+/// "Recently Edited" covers the last week.
+pub const RECENT_EDIT_SECONDS: i64 = 7 * 24 * 3600;
 
 pub struct StoreConfig {
     pub catalog: PathBuf,
@@ -73,6 +75,12 @@ pub enum StoreEvent {
         snapshots: Vec<Snapshot>,
     },
     VariantCreated(VariantId),
+    /// A denoised file is in the catalog.
+    DenoisedAdded {
+        variant: VariantId,
+        name: String,
+        select: bool,
+    },
     /// These variants are gone from the catalog, and every copy of a removed photo with them.
     VariantsRemoved(Vec<VariantId>),
     FolderRemoved,
@@ -80,6 +88,8 @@ pub enum StoreEvent {
     MetadataChanged,
     /// Keywords changed on these variants.
     KeywordsChanged,
+    /// Stacks, collections or keywords changed in a way that can reshuffle what's listed.
+    Reorganised,
     /// Recipes changed behind the app's back, by pasting onto a selection.
     RecipesChanged(Vec<VariantId>),
     SelectAll {
@@ -88,6 +98,8 @@ pub enum StoreEvent {
     },
     ScanProgress(ScanProgress),
     ScanFinished(std::result::Result<ScanReport, String>),
+    /// Something worth telling the user that isn't an error.
+    Info(String),
     Failed(String),
 }
 
@@ -142,10 +154,41 @@ pub struct Store {
     session_file: PathBuf,
 }
 
+/// Seven counts, each answered from an index, so the sidebar stays current without a scan.
+fn catalog_counts(catalog: &Catalog, quick: Option<CollectionId>) -> unlight_catalog::Result<CatalogCounts> {
+    let count = |filter: Filter| catalog.count(&Filter { show_stacked: true, ..filter });
+    let week_ago = now_seconds() - RECENT_EDIT_SECONDS;
+    Ok(CatalogCounts {
+        all: count(Filter::default())?,
+        quick: match quick {
+            Some(collection) => count(Filter { collection: Some(collection), ..Filter::default() })?,
+            None => 0,
+        },
+        last_import: count(Filter { last_import: true, ..Filter::default() })?,
+        recently_edited: count(Filter { edited_since: Some(week_ago), ..Filter::default() })?,
+        unflagged: count(Filter { flag: Some(Flag::Unflagged), ..Filter::default() })?,
+        no_keywords: count(Filter { no_keywords: true, ..Filter::default() })?,
+        missing: count(Filter { status: Some(PhotoStatus::Missing), ..Filter::default() })?,
+        rejected: count(Filter { flag: Some(Flag::Reject), ..Filter::default() })?,
+    })
+}
+
+pub fn now_seconds() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs() as i64)
+}
+
 fn load_lists(catalog: &Catalog) -> unlight_catalog::Result<CatalogLists> {
+    let collections = catalog.collections()?;
+    let quick = collections.iter().find(|each| each.quick).map(|each| each.id);
     Ok(CatalogLists {
+        collection_counts: catalog.collection_counts()?,
+        keyword_counts: catalog.keyword_counts()?,
+        catalog_counts: catalog_counts(catalog, quick)?,
+        target_collection: catalog.target_collection()?,
         folders: catalog.folders()?,
-        collections: catalog.collections()?,
+        collections,
         keywords: catalog.keywords()?,
         presets: catalog.presets()?,
         cameras: catalog.cameras()?,
@@ -247,8 +290,11 @@ fn paste_onto(
     settings: &crate::state::clipboard::CopiedSettings,
 ) -> unlight_catalog::Result<()> {
     for variant in variants {
-        let mut recipe = catalog.variant(*variant)?.recipe;
-        settings.paste_onto(&mut recipe);
+        let stored = catalog.variant(*variant)?;
+        let mut recipe = stored.recipe;
+        let camera = Orientation::from_libraw(catalog.photo(stored.photo)?.orientation);
+        let shown = camera.then(recipe.orientation);
+        settings.paste_onto_shown_as(&mut recipe, shown);
         catalog.save_recipe(*variant, &recipe, "Paste Settings")?;
     }
     Ok(())
@@ -257,7 +303,7 @@ fn paste_onto(
 fn turn_variants(catalog: &Catalog, variants: &[VariantId], turn: Orientation) -> unlight_catalog::Result<()> {
     for variant in variants {
         let mut recipe = catalog.variant(*variant)?.recipe;
-        recipe.orientation = recipe.orientation.then(turn);
+        recipe.turn(turn);
         catalog.save_recipe(*variant, &recipe, turn_label(turn))?;
     }
     Ok(())
@@ -275,6 +321,44 @@ fn apply(catalog: &Catalog, write: Write) -> unlight_catalog::Result<Vec<StoreEv
         } => {
             catalog.save_recipe(variant, &recipe, &label)?;
             Vec::new()
+        }
+        Write::AddDenoised {
+            path,
+            source,
+            select,
+        } => {
+            let current = catalog
+                .variant(source)
+                .map(|found| found.recipe)
+                .unwrap_or_default();
+            let recipe = crate::state::denoise::inherited_recipe(&current);
+            match catalog.add_derived(&path, source, &recipe, "Denoise") {
+                Ok(variant) => {
+                    let name = path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned();
+                    vec![
+                        lists()?,
+                        StoreEvent::DenoisedAdded {
+                            variant,
+                            name,
+                            select,
+                        },
+                    ]
+                }
+                Err(error) => vec![StoreEvent::Failed(format!(
+                    "{} was written but couldn't be added to the catalog ({error}). Import its folder to see it",
+                    path.display()
+                ))],
+            }
+        }
+        Write::AppendMask { variant, mask } => {
+            let mut recipe = catalog.variant(variant)?.recipe;
+            recipe.masks.push(*mask);
+            catalog.save_recipe(variant, &recipe, "Add Mask")?;
+            vec![StoreEvent::RecipesChanged(vec![variant])]
         }
         Write::Undo(variant) => {
             catalog.undo(variant)?;
@@ -374,6 +458,125 @@ fn apply(catalog: &Catalog, write: Write) -> unlight_catalog::Result<Vec<StoreEv
             catalog.delete_collection(id)?;
             vec![lists()?]
         }
+        Write::NewCollection { name, parent, is_set } => {
+            catalog.create_collection_in(&name, parent, is_set)?;
+            vec![lists()?]
+        }
+        Write::RenameCollection { collection, name } => {
+            catalog.rename_collection(collection, &name)?;
+            vec![lists()?]
+        }
+        Write::MoveCollection { collection, parent } => {
+            catalog.move_collection(collection, parent)?;
+            vec![lists()?]
+        }
+        Write::DuplicateCollection(id) => {
+            catalog.duplicate_collection(id)?;
+            vec![lists()?]
+        }
+        Write::SetTargetCollection(target) => {
+            catalog.set_target_collection(target)?;
+            vec![lists()?]
+        }
+        Write::ToggleTarget(variants) => {
+            let target = match catalog.target_collection()? {
+                Some(target) => target,
+                None => catalog.quick_collection()?,
+            };
+            let name = catalog
+                .collections()?
+                .into_iter()
+                .find(|each| each.id == target)
+                .map_or_else(String::new, |each| each.name);
+            let photos = crate::state::transfer::count_of(variants.len(), "photo", "photos");
+            let message = if catalog.collection_has_all(target, &variants)? {
+                catalog.remove_from_collection(target, &variants)?;
+                format!("Removed {photos} from {name}")
+            } else {
+                catalog.add_to_collection(target, &variants)?;
+                format!("Added {photos} to {name}")
+            };
+            vec![lists()?, StoreEvent::Reorganised, StoreEvent::Info(message)]
+        }
+        Write::AddToQuick(variants) => {
+            let quick = catalog.quick_collection()?;
+            catalog.add_to_collection(quick, &variants)?;
+            vec![lists()?, StoreEvent::Reorganised]
+        }
+        Write::EmptyCollection(id) => {
+            catalog.empty_collection(id)?;
+            vec![lists()?, StoreEvent::Reorganised]
+        }
+        Write::TagWithKeyword { variants, keyword } => {
+            catalog.add_keyword(&variants, keyword)?;
+            vec![lists()?, StoreEvent::KeywordsChanged]
+        }
+        Write::RenameKeyword { keyword, name } => {
+            catalog.rename_keyword(keyword, &name)?;
+            vec![lists()?, StoreEvent::KeywordsChanged]
+        }
+        Write::DeleteKeyword(keyword) => {
+            catalog.delete_keyword(keyword)?;
+            vec![lists()?, StoreEvent::KeywordsChanged, StoreEvent::Reorganised]
+        }
+        Write::MergeKeyword { from, into } => {
+            catalog.merge_keyword(from, into)?;
+            vec![lists()?, StoreEvent::KeywordsChanged, StoreEvent::Reorganised]
+        }
+        Write::Stack(variants) => {
+            catalog.stack(&variants)?;
+            vec![lists()?, StoreEvent::Reorganised]
+        }
+        Write::Unstack(variants) => {
+            catalog.unstack(&variants)?;
+            vec![lists()?, StoreEvent::Reorganised]
+        }
+        Write::SetStacksCollapsed { variants, collapsed } => {
+            catalog.set_stacks_collapsed(&variants, collapsed)?;
+            vec![StoreEvent::Reorganised]
+        }
+        Write::SetAllStacksCollapsed(collapsed) => {
+            catalog.set_all_stacks_collapsed(collapsed)?;
+            vec![StoreEvent::Reorganised]
+        }
+        Write::SetStackCover(variant) => {
+            catalog.set_stack_cover(variant)?;
+            vec![StoreEvent::Reorganised]
+        }
+        Write::AutoStack { variants, gap_seconds } => {
+            catalog.auto_stack(&variants, gap_seconds)?;
+            vec![lists()?, StoreEvent::Reorganised]
+        }
+        Write::RemoveRejected { variants, trash } => {
+            let home = if trash { crate::trash::home_trash() } else { None };
+            let mut events = Vec::new();
+            if trash && home.is_none() {
+                events.push(StoreEvent::Failed("Couldn't find the trash folder, so nothing was removed".into()));
+                return Ok(events);
+            }
+            let outcome = crate::reject::remove_rejected(catalog, &variants, home.as_deref());
+            events.push(lists()?);
+            events.push(StoreEvent::VariantsRemoved(outcome.removed));
+            if outcome.kept > 0 {
+                events.push(StoreEvent::Info(format!(
+                    "Kept {} because one of their copies isn't rejected",
+                    crate::state::transfer::count_of(outcome.kept, "photo", "photos")
+                )));
+            }
+            if !outcome.failures.is_empty() {
+                events.push(StoreEvent::Failed(format!("Problems: {}", outcome.failures.join("; "))));
+            }
+            events
+        }
+        Write::AutoStackView { filter, gap_seconds } => {
+            let ids = select_all(catalog, &filter, Sort::default())?;
+            catalog.auto_stack(&ids, gap_seconds)?;
+            vec![lists()?, StoreEvent::Reorganised]
+        }
+        Write::StackWithCopies(variants) => {
+            catalog.stack_with_copies(&variants)?;
+            vec![lists()?, StoreEvent::Reorganised]
+        }
         Write::SavePreset {
             group,
             name,
@@ -402,6 +605,28 @@ fn apply(catalog: &Catalog, write: Write) -> unlight_catalog::Result<Vec<StoreEv
     })
 }
 
+/// One message per folder, so a read-only folder of a thousand photos is one complaint and
+/// not a thousand.
+fn sidecar_failure_messages(failures: &[(PathBuf, String)]) -> Vec<String> {
+    let mut folders: Vec<(&PathBuf, usize, &str)> = Vec::new();
+    for (folder, error) in failures {
+        match folders.iter_mut().find(|entry| entry.0 == folder) {
+            Some(entry) => entry.1 += 1,
+            None => folders.push((folder, 1, error)),
+        }
+    }
+    folders
+        .into_iter()
+        .map(|(folder, count, error)| {
+            let place = if folder.as_os_str().is_empty() { "an unknown folder".to_owned() } else { folder.display().to_string() };
+            match count {
+                1 => format!("Couldn't write a sidecar in {place}: {error}"),
+                _ => format!("Couldn't write {count} sidecars in {place}: {error}"),
+            }
+        })
+        .collect()
+}
+
 /// Brings sidecars up to date whenever the catalog has been quiet for `delay`. Whatever is
 /// left when the app closes stays marked dirty, so the next run finishes it.
 fn sync_sidecars(
@@ -426,14 +651,19 @@ fn sync_sidecars(
         };
         // Writing would overwrite someone else's change to the file, so those wait for the user.
         let conflicts = catalog.sidecar_conflicts().unwrap_or_default();
+        let mut failures = Vec::new();
         for photo in dirty.into_iter().filter(|photo| !conflicts.contains(photo)) {
             if stopping.load(Ordering::SeqCst) {
                 return;
             }
             if let Err(error) = catalog.write_sidecar(photo) {
-                outbox.send(StoreEvent::Failed(format!("Couldn't write a sidecar: {error}")));
+                let folder = catalog.photo(photo).ok().and_then(|photo| photo.path.parent().map(Path::to_owned));
+                failures.push((folder.unwrap_or_default(), error.to_string()));
             }
             thread::sleep(SIDECAR_GAP);
+        }
+        for message in sidecar_failure_messages(&failures) {
+            outbox.send(StoreEvent::Failed(message));
         }
     }
 }
@@ -513,6 +743,11 @@ impl Store {
 
     pub fn session_file(&self) -> &Path {
         &self.session_file
+    }
+
+    /// The export dialog's remembered settings, beside the session file.
+    pub fn export_prefs_file(&self) -> PathBuf {
+        self.session_file.with_file_name("export.json")
     }
 
     /// Sets what to call when an event arrives, since an idle UI isn't polling.
@@ -632,5 +867,20 @@ impl Drop for Store {
         for thread in self.threads.drain(..).chain(scans) {
             let _ = thread.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_folder_of_failed_sidecars_is_one_message_with_a_count() {
+        let failure = |folder: &str| (PathBuf::from(folder), "Permission denied".to_owned());
+        let messages = sidecar_failure_messages(&[failure("/ro"), failure("/ro"), failure("/other"), failure("/ro")]);
+        assert_eq!(messages.len(), 2);
+        assert!(messages[0].contains("3 sidecars") && messages[0].contains("/ro"), "{messages:?}");
+        assert!(messages[1].contains("a sidecar in /other"), "{messages:?}");
+        assert!(sidecar_failure_messages(&[]).is_empty());
     }
 }

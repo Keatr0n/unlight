@@ -78,6 +78,15 @@ enum Command {
         recipe: Option<PathBuf>,
         #[arg(long)]
         list_presets: bool,
+        /// Print where the time went, stage by stage.
+        #[arg(long)]
+        timings: bool,
+        /// Export one photo after another instead of through the pipeline.
+        #[arg(long)]
+        serial: bool,
+        /// How many devices render at once.
+        #[arg(long, default_value_t = 2)]
+        gpu_workers: usize,
     },
     /// Render the fit-to-screen preview path to a PNG.
     Preview {
@@ -275,8 +284,9 @@ fn main() -> Result<()> {
             deliver::list_presets();
             Ok(())
         }
-        Command::Export { files, output, preset, recipe, .. } => {
-            deliver::run(&files, &output, &preset, &load_recipe(recipe.as_deref())?)
+        Command::Export { files, output, preset, recipe, timings, serial, gpu_workers, .. } => {
+            let options = deliver::Options { timings, serial, gpu_workers };
+            deliver::run(&files, &output, &preset, &load_recipe(recipe.as_deref())?, &options)
         }
         Command::Preview { file, output, width, recipe } => {
             preview(&file, &output, width, recipe.as_deref())

@@ -245,9 +245,9 @@ fn dab_instance(dab: &BrushDab) -> DabInstance {
 fn field_rows(masks: &[Mask]) -> Vec<FieldRow> {
     let applied = masks.iter().enumerate();
     applied
-        .filter(|(_, mask)| mask.enabled && !mask.components.is_empty() && !mask.adjustments.is_neutral())
+        .filter(|(_, mask)| mask.enabled && !mask.components.is_empty() && !mask.applied().is_neutral())
         .map(|(index, mask)| FieldRow {
-            offsets: field_offsets(&mask.adjustments),
+            offsets: field_offsets(&mask.applied()),
             layer: index as i32,
             padding: [0; 3],
         })
@@ -304,7 +304,7 @@ fn blend_of(color: wgpu::BlendComponent) -> Option<wgpu::BlendState> {
 }
 
 impl MaskPipelines {
-    pub(crate) fn new(device: &wgpu::Device) -> Self {
+    pub(crate) fn new(device: &crate::pipelines::Compiler) -> Self {
         let common = include_str!("shaders/mask_common.wgsl");
         let module = |label: &str, body: &str| {
             device.create_shader_module(wgpu::ShaderModuleDescriptor {

@@ -318,6 +318,7 @@ mod tests {
     use super::*;
     use unlight_lens::PhotoLens;
     use unlight_raw::{Cfa, ColorData, Metadata, Opcode, Opcodes, RawImage, WarpPlane, WarpRectilinear};
+    use unlight_recipe::Orientation;
 
     const ASPECT: f32 = 1.5;
 
@@ -551,5 +552,48 @@ mod tests {
         let g = warped([1.0, -0.1, 0.0, 0.0], [0.0; 2], [0.5, 0.5], LensCorrections::default());
         let fit = g.frame_fit(ASPECT, false);
         assert!(fit[0][0] < 1.0, "{fit:?}");
+    }
+
+    /// How far each point of a display-oriented view moves, as the photo is sampled.
+    fn drift(transform: &Transform, orientation: Orientation) -> Vec<[f32; 2]> {
+        let g = Geometry::new(&Crop::default(), transform, &LensCorrections::default(), ASPECT, &Optics::default());
+        [[0.2, 0.3], [0.8, 0.7], [0.3, 0.8], [0.7, 0.2]]
+            .into_iter()
+            .map(|view| {
+                let seen = orientation.to_display(g.source_uv(orientation.to_sensor(view), ASPECT));
+                [seen[0] - view[0], seen[1] - view[1]]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn transform_sliders_act_along_the_displayed_axes_in_every_orientation() {
+        type Setter = fn(&mut Transform);
+        let sliders: [(&str, Setter); 6] = [
+            ("vertical", |t| t.vertical = 40.0),
+            ("horizontal", |t| t.horizontal = 40.0),
+            ("rotate", |t| t.rotate = 4.0),
+            ("aspect", |t| t.aspect = 40.0),
+            ("x offset", |t| t.offset_x = 20.0),
+            ("y offset", |t| t.offset_y = 20.0),
+        ];
+        for (name, set) in sliders {
+            let mut shown = Transform::default();
+            set(&mut shown);
+            let reference = drift(&shown, Orientation::Normal);
+            for orientation in Orientation::ALL {
+                let moved = drift(&shown.from_displayed(orientation), orientation);
+                for (want, got) in reference.iter().zip(&moved) {
+                    for axis in 0..2 {
+                        let agree = if want[axis].abs() < 1e-4 {
+                            got[axis].abs() < 1e-4
+                        } else {
+                            got[axis] * want[axis] > 0.0
+                        };
+                        assert!(agree, "{name} on {orientation:?}: wanted {want:?}, got {got:?}");
+                    }
+                }
+            }
+        }
     }
 }

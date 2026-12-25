@@ -3,6 +3,7 @@
 
 use crate::{
     loader::{Job, Loaded, Loader, PreviewJob},
+    pictures::{Pictures, RowLook, Standing},
     state::{AppState, DecodeState, view::Orientation},
 };
 use eframe::egui;
@@ -11,7 +12,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-use unlight_catalog::{LibraryRow, PhotoStatus, PreviewCache, RgbaImage};
+use unlight_catalog::{Catalog, LibraryRow, PhotoStatus, PreviewCache, PreviewSize, RgbaImage};
 use unlight_engine::{GpuContext, Session};
 use unlight_raw::Metadata;
 use unlight_recipe::Recipe;
@@ -46,8 +47,25 @@ struct Thumbnail {
     last_shown: u64,
 }
 
+/// A picture to paint for a row, and whether it already has the row's turn in it.
+pub struct Picture<'a> {
+    pub texture: &'a egui::TextureHandle,
+    /// How to turn it when painting. Renders of edits are stored the right way up.
+    pub turned: Orientation,
+    /// Out of date: a render of the current edit is on its way.
+    pub updating: bool,
+}
+
 pub struct Darkroom {
     loader: Loader,
+    pictures: Pictures,
+    /// Whether the open photo's picture follows its edit. Tests switch it off to measure
+    /// what following costs a slider frame.
+    pub follow_edits: bool,
+    /// Keeps background renders waiting, so a test can look at the "updating" state.
+    pub hold_renders: bool,
+    render_paused: bool,
+    focus_variant: Option<unlight_catalog::VariantId>,
     live: Vec<LivePhoto>,
     decoding: HashSet<PathBuf>,
     previews: HashMap<PathBuf, egui::TextureHandle>,
@@ -60,19 +78,31 @@ pub struct Darkroom {
     frame: u64,
     next_serial: u64,
     focus: Option<PathBuf>,
+    /// What the focused photo's decode was queued with, for when it has to be queued again.
+    focus_job: Option<(LibraryRow, Recipe)>,
 }
 
-fn to_texture(ctx: &egui::Context, name: &str, image: &RgbaImage) -> egui::TextureHandle {
+pub(crate) fn to_texture(ctx: &egui::Context, name: &str, image: &RgbaImage) -> egui::TextureHandle {
     let size = [image.width as usize, image.height as usize];
     let color = egui::ColorImage::from_rgba_unmultiplied(size, &image.pixels);
     ctx.load_texture(name, color, egui::TextureOptions::LINEAR)
 }
 
 impl Darkroom {
-    pub fn new(context: Arc<GpuContext>, previews: Arc<PreviewCache>, ctx: &egui::Context) -> Self {
+    pub fn new(
+        context: Arc<GpuContext>,
+        previews: Arc<PreviewCache>,
+        catalog: Arc<Catalog>,
+        ctx: &egui::Context,
+    ) -> Self {
         let waker = ctx.clone();
         let repaint: Arc<dyn Fn() + Send + Sync> = Arc::new(move || waker.request_repaint());
         Self {
+            pictures: Pictures::new(context.clone(), previews.clone(), catalog, ctx),
+            follow_edits: true,
+            hold_renders: false,
+            render_paused: false,
+            focus_variant: None,
             loader: Loader::new(context, previews, repaint),
             live: Vec::new(),
             decoding: HashSet::new(),
@@ -86,11 +116,49 @@ impl Darkroom {
             frame: 0,
             next_serial: 0,
             focus: None,
+            focus_job: None,
         }
     }
 
     pub fn thumbnail(&self, path: &Path) -> Option<&egui::TextureHandle> {
         self.thumbnails.get(path).map(|thumbnail| &thumbnail.texture)
+    }
+
+    /// What to paint for a row at `size`: the render of its edit if it has one, or the
+    /// camera's preview. The old render stays up until the new one is ready.
+    pub fn picture(&self, row: &LibraryRow, size: PreviewSize) -> Option<Picture<'_>> {
+        if let Some(hash) = row.recipe_hash
+            && let Some(found) = self.pictures.find(row.variant, hash, size)
+        {
+            return Some(Picture { texture: found.texture, turned: Orientation::Normal, updating: !found.current && self.pictures.pending(row) });
+        }
+        let embedded = match size {
+            PreviewSize::Grid => self.thumbnail(&row.path).or_else(|| self.previews.get(&row.path)),
+            PreviewSize::Loupe => self.preview(&row.path),
+        };
+        embedded.map(|texture| Picture { texture, turned: row.turned, updating: self.pictures.pending(row) })
+    }
+
+    /// Whether a row's picture is saved, waiting on a render, or an edit not yet written.
+    pub fn standing(&self, row: &LibraryRow) -> Standing {
+        self.pictures.standing(row)
+    }
+
+    /// Keeps the open photo's picture following its edit, including changes not yet written
+    /// to the catalog. Returns how its row should now read.
+    pub fn follow_edit(&mut self, ctx: &egui::Context, state: &mut AppState) -> Option<(unlight_catalog::VariantId, RowLook)> {
+        self.render_paused = self.hold_renders || state.gesture_active || !self.decoding.is_empty();
+        if !self.follow_edits {
+            return None;
+        }
+        let row = state.focused()?;
+        self.focus_variant = Some(row.variant);
+        let edit = state.edit().filter(|edit| edit.variant == row.variant)?;
+        let live = self.live.iter_mut().find(|live| live.path == row.path);
+        let look = self.pictures.follow_edit(ctx, row, edit, live, state.gesture_active, state.now);
+        let variant = row.variant;
+        state.device_lost |= self.pictures.take_loss();
+        Some((variant, look))
     }
 
     /// The best image available without the raw: the preview, or the thumbnail until it lands.
@@ -129,6 +197,7 @@ impl Darkroom {
 
     /// Says a row is on screen this frame.
     pub fn show_row(&mut self, row: &LibraryRow) {
+        self.pictures.see(row, PreviewSize::Grid);
         if let Some(thumbnail) = self.thumbnails.get_mut(&row.path) {
             thumbnail.last_shown = self.frame;
         } else if !self.shown_rows.iter().any(|shown| shown.path == row.path) {
@@ -149,6 +218,8 @@ impl Darkroom {
             self.last_shown_paths = paths;
         }
         self.evict_thumbnails();
+        let focused_live = self.focus_variant.is_some() && self.focus.as_ref().is_some_and(|path| self.live(path).is_some());
+        self.pictures.end_frame(self.render_paused, self.focus_variant, focused_live);
     }
 
     fn evict_thumbnails(&mut self) {
@@ -172,19 +243,29 @@ impl Darkroom {
             && !matches!(state.decode.get(path), Some(DecodeState::Failed(_)))
     }
 
-    fn queue_preview(&mut self, row: &LibraryRow) {
+    fn queue_preview(&mut self, row: &LibraryRow, express: bool) {
         if !self.previews.contains_key(&row.path) && self.previews_wanted.insert(row.path.clone()) {
-            self.loader.push(Job::Preview(PreviewJob::of(row)));
+            let job = Job::Preview(PreviewJob::of(row));
+            if express {
+                self.loader.push_express(job);
+            } else {
+                self.loader.push(job);
+            }
         }
     }
 
-    fn queue_decode(&mut self, row: &LibraryRow, recipe: &Recipe, state: &AppState) {
+    fn queue_decode(&mut self, row: &LibraryRow, recipe: &Recipe, state: &AppState, express: bool) {
         if row.status == PhotoStatus::Available && self.needs_decode(&row.path, state) {
             self.decoding.insert(row.path.clone());
-            self.loader.push(Job::Session {
+            let job = Job::Session {
                 path: row.path.clone(),
                 recipe: Box::new(recipe.clone()),
-            });
+            };
+            if express {
+                self.loader.push_express(job);
+            } else {
+                self.loader.push(job);
+            }
         }
     }
 
@@ -199,33 +280,50 @@ impl Darkroom {
         state: &AppState,
     ) {
         self.focus = Some(row.path.clone());
+        self.focus_job = Some((row.clone(), recipe.clone()));
         for cancelled in self.loader.cancel_photo_jobs() {
             match cancelled {
                 Job::Preview(preview) => self.previews_wanted.remove(&preview.path),
                 Job::Session { path, .. } => self.decoding.remove(&path),
-                Job::Thumbnail(_) => false,
+                Job::Thumbnail(_) | Job::Warm { .. } => false,
             };
         }
-        self.queue_preview(row);
-        self.queue_decode(row, recipe, state);
+        self.loader.set_wanted(
+            std::iter::once(row.path.clone()).chain(neighbours.iter().map(|neighbour| neighbour.path.clone())),
+        );
+        self.queue_preview(row, true);
+        self.queue_decode(row, recipe, state, true);
         for neighbour in neighbours {
-            self.queue_preview(neighbour);
+            self.queue_preview(neighbour, false);
         }
         self.evict(&row.path, neighbours);
     }
 
     /// Previews for rows the compare and survey views want.
     pub fn want_preview(&mut self, row: &LibraryRow) {
-        self.queue_preview(row);
+        self.pictures.see(row, PreviewSize::Loupe);
+        self.queue_preview(row, false);
     }
 
     /// Decodes the neighbours. Called once the current photo is up, so that their GPU work
     /// doesn't compete with it.
-    pub fn preload(&mut self, current: &Path, neighbours: &[(LibraryRow, Recipe)], state: &AppState) {
+    pub fn preload(
+        &mut self,
+        current: &Path,
+        neighbours: &[(LibraryRow, Recipe)],
+        warm: &[LibraryRow],
+        state: &AppState,
+    ) {
         let rows: Vec<LibraryRow> = neighbours.iter().map(|(row, _)| row.clone()).collect();
         self.evict(current, &rows);
         for (row, recipe) in neighbours {
-            self.queue_decode(row, recipe, state);
+            self.queue_decode(row, recipe, state, false);
+        }
+        self.loader.add_wanted(warm.iter().map(|row| row.path.clone()));
+        for row in warm.iter().filter(|row| row.status == PhotoStatus::Available) {
+            if self.live(&row.path).is_none() {
+                self.loader.push(Job::Warm { path: row.path.clone() });
+            }
         }
     }
 
@@ -246,6 +344,7 @@ impl Darkroom {
 
     /// Takes in finished work.
     pub fn pump(&mut self, ctx: &egui::Context, state: &mut AppState) {
+        state.device_lost |= self.pictures.pump(ctx);
         while let Some(loaded) = self.loader.try_next() {
             match loaded {
                 Loaded::Thumbnail { path, image } => {
@@ -273,6 +372,15 @@ impl Darkroom {
                 } => {
                     state.decode.insert(path.clone(), DecodeState::Ready);
                     self.adopt(path, *session, metadata);
+                }
+                Loaded::SessionSkipped { path } => {
+                    self.decoding.remove(&path);
+                    // The user came back to it after the worker had given up on it.
+                    if let Some((row, recipe)) = self.focus_job.clone()
+                        && row.path == path
+                    {
+                        self.queue_decode(&row, &recipe, state, true);
+                    }
                 }
                 Loaded::SessionFailed {
                     path,

@@ -14,6 +14,8 @@ pub enum EngineError {
     ImageTooLarge { width: u32, height: u32, limit: u32 },
     #[error("too many device losses during export ({0}), giving up")]
     RecoveryExhausted(u32),
+    #[error("cancelled")]
+    Cancelled,
 }
 
 pub type Result<T> = std::result::Result<T, EngineError>;

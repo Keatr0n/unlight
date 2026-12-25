@@ -8,7 +8,7 @@ use std::fs;
 use support::{app, live, sample, save, settle};
 use unlight_app::{
     action::Action,
-    state::{Compare, Effect, Lights, Tool, local::MaskKind, sections::Section, view::Zoom},
+    state::{Compare, Lights, Tool, local::MaskKind, sections::Section, view::Zoom},
 };
 use unlight_catalog::{Flag, Label};
 use unlight_recipe::MaskShape;
@@ -356,16 +356,16 @@ fn a_real_photo_exports_and_lands_on_disk() {
         .as_mut()
         .expect("export form");
     form.choose_preset(1);
-    form.directory = output.display().to_string();
+    form.config.location.folder = output.display().to_string();
     harness.step();
     harness.step();
     save(&mut harness, "export_real_form");
-    harness.state_mut().state.effects.push(Effect::StartExport);
+    harness.state_mut().state.start_export_from_form();
     harness.step();
     settle(&mut harness, |app| {
-        app.state.export_run.as_ref().is_some_and(|run| run.finished)
+        app.state.export.runs.last().is_some_and(|run| run.finished)
     });
-    let run = harness.state().state.export_run.clone().expect("a finished run");
+    let run = harness.state().state.export.runs.last().cloned().expect("a finished run");
     assert!(run.failures.is_empty(), "{:?}", run.failures);
     let files: Vec<_> = fs::read_dir(&output).expect("output folder").flatten().collect();
     assert_eq!(files.len(), 1);

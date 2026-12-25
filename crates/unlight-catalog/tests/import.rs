@@ -637,6 +637,52 @@ fn both_sides_changing_is_a_conflict_that_keeps_the_catalog() {
 }
 
 #[test]
+fn a_sidecar_copy_keeps_foreign_content_and_leaves_the_source_alone() {
+    let test = TestCatalog::new();
+    SyntheticRaw::default().write(&test.path("a.dng"));
+    test.scan();
+    let (photo, variant) = only_photo(&test);
+    let sidecar = test.catalog.write_sidecar(photo).unwrap();
+    test.catalog.set_rating(&[variant], 3).unwrap();
+    let foreign = r#"<rdf:Description xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Exposure2012="+0.50"/></rdf:RDF>"#;
+    let text = fs::read_to_string(&sidecar).unwrap().replace("</rdf:RDF>", foreign);
+    fs::write(&sidecar, text).unwrap();
+    age_file(&sidecar);
+    assert_eq!(test.scan().sidecar_conflicts, 1);
+    let before = fs::read(&sidecar).unwrap();
+
+    let destination = test.dir.path().join("out.xmp");
+    test.catalog.write_sidecar_copy(variant, &destination).unwrap();
+
+    assert_eq!(fs::read(&sidecar).unwrap(), before, "the photo's own sidecar is as it was");
+    assert_eq!(test.catalog.sidecar_conflicts().unwrap(), [photo], "still unresolved");
+    assert_eq!(test.catalog.dirty_sidecars().unwrap(), [photo], "still unsaved");
+    let copy = fs::read_to_string(&destination).unwrap();
+    assert!(copy.contains("crs:Exposure2012"), "someone else's settings come along");
+    assert!(copy.contains(r#"xmp:Rating="3""#), "the catalog's metadata is what's written");
+}
+
+#[test]
+fn a_sidecar_copy_of_a_virtual_copy_carries_that_copys_recipe() {
+    let test = TestCatalog::new();
+    SyntheticRaw::default().write(&test.path("a.dng"));
+    test.scan();
+    let (_, master) = only_photo(&test);
+    let copy = test.catalog.create_virtual_copy(master).unwrap();
+    let mut recipe = Recipe::default();
+    recipe.basic.exposure = 1.25;
+    test.catalog.save_recipe(copy, &recipe, "Exposure").unwrap();
+
+    let destination = test.dir.path().join("copy.xmp");
+    test.catalog.write_sidecar_copy(copy, &destination).unwrap();
+    let data = unlight_catalog::xmp::read_sidecar(&destination).unwrap();
+    assert_eq!(data.recipe, Some(recipe));
+    let master_destination = test.dir.path().join("master.xmp");
+    test.catalog.write_sidecar_copy(master, &master_destination).unwrap();
+    assert_eq!(unlight_catalog::xmp::read_sidecar(&master_destination).unwrap().recipe, None);
+}
+
+#[test]
 fn a_new_catalog_rebuilds_edits_from_sidecars() {
     let test = TestCatalog::new();
     SyntheticRaw::default().write(&test.path("a.dng"));
@@ -673,4 +719,64 @@ fn an_import_leaves_no_foreign_key_violations() {
         .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |row| row.get(0))
         .unwrap();
     assert_eq!(violations, 0);
+}
+
+#[test]
+fn names_with_spaces_and_unicode_import_and_keep_their_sidecars() {
+    let test = TestCatalog::new();
+    for (seed, name) in ["my photo (1).dng", "été/日本語 写真.dng", "emoji 📷.dng"].iter().enumerate() {
+        SyntheticRaw { seed: seed as u32, ..SyntheticRaw::default() }.write(&test.path(name));
+    }
+    let report = test.scan();
+    assert_eq!((report.added, report.failures.len()), (3, 0), "{report:?}");
+    for row in rows(&test) {
+        test.catalog.set_rating(&[row.variant], 3).unwrap();
+        let sidecar = test.catalog.write_sidecar(row.photo).unwrap();
+        assert!(sidecar.is_file(), "{sidecar:?}");
+        test.catalog.read_sidecar(row.photo).unwrap();
+    }
+    assert_eq!(test.scan().changed, 0);
+}
+
+#[test]
+fn files_whose_names_differ_only_by_case_are_two_photos_with_their_own_sidecars() {
+    let test = TestCatalog::new();
+    SyntheticRaw { seed: 1, ..SyntheticRaw::default() }.write(&test.path("IMG_1.dng"));
+    SyntheticRaw { seed: 2, ..SyntheticRaw::default() }.write(&test.path("img_1.dng"));
+    let report = test.scan();
+    assert_eq!(report.added, 2, "{report:?}");
+    let all = rows(&test);
+    assert_eq!(all.len(), 2);
+    for row in &all {
+        test.catalog.set_rating(&[row.variant], if row.path.ends_with("IMG_1.dng") { 1 } else { 5 }).unwrap();
+        test.catalog.write_sidecar(row.photo).unwrap();
+    }
+    let ratings = |name: &str| {
+        let row = rows(&test).into_iter().find(|row| row.path.ends_with(name)).unwrap();
+        test.catalog.read_sidecar(row.photo).unwrap();
+        test.catalog.variant(row.variant).unwrap().rating
+    };
+    assert_eq!((ratings("IMG_1.dng"), ratings("img_1.dng")), (1, 5));
+}
+
+#[test]
+fn a_read_only_folder_makes_the_sidecar_write_an_error_and_leaves_the_photo_dirty() {
+    let test = TestCatalog::new();
+    SyntheticRaw::default().write(&test.path("locked/a.dng"));
+    test.scan();
+    let (photo, variant) = only_photo(&test);
+    test.catalog.set_rating(&[variant], 2).unwrap();
+    let folder = test.path("locked");
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o555)).unwrap();
+    let outcome = test.catalog.write_sidecar(photo);
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+    if unsafe_is_root() {
+        return;
+    }
+    assert!(outcome.is_err());
+    assert_eq!(test.catalog.dirty_sidecars().unwrap(), vec![photo]);
+}
+
+fn unsafe_is_root() -> bool {
+    fs::metadata("/proc/self").is_ok_and(|meta| std::os::unix::fs::MetadataExt::uid(&meta) == 0)
 }

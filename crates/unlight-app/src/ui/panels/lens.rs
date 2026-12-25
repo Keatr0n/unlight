@@ -3,22 +3,22 @@ use crate::{
     state::edit::{PhotoEdit, Step},
     ui::widgets::{
         controls::{check_row, note, subheading},
-        slider::Spec,
+        slider::{Reveals, Spec},
     },
 };
 use eframe::egui::Ui;
 
-const PROFILE_DISTORTION: Spec = Spec::amount("Distortion", 200.0).named("Profile Distortion");
+const PROFILE_DISTORTION: Spec = Spec::amount("Distortion", 200.0).named("Profile Distortion").reveals(Reveals::Nothing);
 const PROFILE_VIGNETTE: Spec = Spec::amount("Vignetting", 200.0).named("Profile Vignetting");
 const PURPLE_AMOUNT: Spec = Spec::amount("Purple", 20.0)
     .named("Purple Amount")
-    .decimals(0, 1.0);
-const PURPLE_LOW: Spec = Spec::amount("Hue Low", 100.0).named("Purple Hue Low");
-const PURPLE_HIGH: Spec = Spec::amount("Hue High", 100.0).named("Purple Hue High");
-const GREEN_AMOUNT: Spec = Spec::amount("Green", 20.0).named("Green Amount").decimals(0, 1.0);
-const GREEN_LOW: Spec = Spec::amount("Hue Low", 100.0).named("Green Hue Low");
-const GREEN_HIGH: Spec = Spec::amount("Hue High", 100.0).named("Green Hue High");
-const MANUAL_DISTORTION: Spec = Spec::bipolar("Distortion", 100.0).named("Manual Distortion");
+    .decimals(0, 1.0).reveals(Reveals::Fine);
+const PURPLE_LOW: Spec = Spec::amount("Hue Low", 100.0).named("Purple Hue Low").reveals(Reveals::Fine);
+const PURPLE_HIGH: Spec = Spec::amount("Hue High", 100.0).named("Purple Hue High").reveals(Reveals::Fine);
+const GREEN_AMOUNT: Spec = Spec::amount("Green", 20.0).named("Green Amount").decimals(0, 1.0).reveals(Reveals::Fine);
+const GREEN_LOW: Spec = Spec::amount("Hue Low", 100.0).named("Green Hue Low").reveals(Reveals::Fine);
+const GREEN_HIGH: Spec = Spec::amount("Hue High", 100.0).named("Green Hue High").reveals(Reveals::Fine);
+const MANUAL_DISTORTION: Spec = Spec::bipolar("Distortion", 100.0).named("Manual Distortion").reveals(Reveals::Nothing);
 const MANUAL_VIGNETTE: Spec = Spec::bipolar("Vignetting", 100.0).named("Manual Vignetting");
 const MIDPOINT: Spec = Spec::amount("Midpoint", 100.0).named("Vignetting Midpoint");
 

@@ -121,6 +121,10 @@ pub struct ImageMetadata {
     pub creator: Option<String>,
     pub copyright: Option<String>,
     pub gps: Option<GpsPosition>,
+    /// Free text for the `{text}` file name token.
+    pub custom_text: Option<String>,
+    /// Written as the file's resolution tags, which matter only to print workflows.
+    pub ppi: Option<u32>,
 }
 
 /// Metadata in the form the encoders embed it.

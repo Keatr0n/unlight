@@ -12,6 +12,7 @@ use support::{
 };
 use unlight_app::{
     action::Action,
+    app::App,
     state::{
         Dialog, LibraryView, Module, Tool,
         clipboard::SettingGroup,
@@ -490,7 +491,7 @@ fn a_folder_can_be_removed_from_its_menu() {
     app.state_mut().state.apply(Action::ShowGrid);
     app.step();
     app.step();
-    app.get_by_label("photos   2").click_secondary();
+    app.get_by_label("photos").click_secondary();
     app.step();
     app.step();
     app.step();
@@ -884,13 +885,17 @@ fn exports_in(directory: &std::path::Path) -> Vec<PathBuf> {
     })
 }
 
+fn export_finished(app: &App) -> bool {
+    app.state.export.runs.last().is_some_and(|run| run.finished)
+}
+
 fn start_export(app: &mut TestApp, directory: &std::path::Path) {
     app.key_press_modifiers(Modifiers::COMMAND | Modifiers::SHIFT, Key::E);
     app.step();
     app.step();
     assert_eq!(app.state().state.dialog, Some(Dialog::Export));
     let form = app.state_mut().state.export_form.as_mut().expect("export form");
-    form.directory = directory.display().to_string();
+    form.config.location.folder = directory.display().to_string();
     app.step();
     app.step();
     save(app, "export_form");
@@ -914,10 +919,7 @@ fn a_turned_photo_exports_turned() {
     let mut app = library_app(1);
     let plain = app.fixture.dir.path().join("plain");
     start_export(&mut app, &plain);
-    settle(&mut app, |app| app.state.export_run.as_ref().is_some_and(|run| run.finished));
-    app.get_by_label("Done").click();
-    app.step();
-    app.step();
+    settle(&mut app, export_finished);
     let (width, height) = jpeg_size(&exports_in(&plain)[0]);
     assert_ne!(width, height);
 
@@ -927,7 +929,7 @@ fn a_turned_photo_exports_turned() {
     start_export(&mut app, &turned);
     let written = turned.clone();
     settle(&mut app, move |app| {
-        app.state.export_run.as_ref().is_some_and(|run| run.finished) && !exports_in(&written).is_empty()
+        export_finished(app) && !exports_in(&written).is_empty()
     });
     assert_eq!(jpeg_size(&exports_in(&turned)[0]), (height, width));
 }
@@ -940,18 +942,13 @@ fn a_batch_exports_on_a_worker_and_lists_what_failed() {
     fs::remove_file(&gone).unwrap();
     let output = app.fixture.dir.path().join("out");
     start_export(&mut app, &output);
-    settle(&mut app, |app| {
-        app.state.export_run.as_ref().is_some_and(|run| run.finished)
-    });
-    let run = app.state().state.export_run.clone().unwrap();
+    settle(&mut app, export_finished);
+    let run = app.state().state.export.runs.last().cloned().unwrap();
     assert_eq!(run.total, 3);
     assert_eq!(run.failures.len(), 1, "{:?}", run.failures);
     assert!(run.failures[0].name.contains("photo-001"));
     assert_eq!(exports_in(&output).len(), 2);
     save(&mut app, "export_finished");
-    app.get_by_label("Done").click();
-    app.step();
-    app.step();
     assert_eq!(app.state().state.dialog, None);
 }
 
@@ -962,15 +959,11 @@ fn cancelling_stops_after_the_file_in_progress() {
     settle(&mut app, |app| app.state.library.selection_len() == 8);
     let output = app.fixture.dir.path().join("out");
     start_export(&mut app, &output);
-    settle(&mut app, |app| {
-        app.state.export_run.as_ref().is_some_and(|run| run.done >= 1)
-    });
-    app.get_by_label("Cancel Export").click();
+    settle(&mut app, |app| app.state.export.runs.last().is_some_and(|run| run.done >= 1));
+    app.get_by_label("Cancel the exports").click();
     app.step();
-    settle(&mut app, |app| {
-        app.state.export_run.as_ref().is_some_and(|run| run.finished)
-    });
-    let run = app.state().state.export_run.clone().unwrap();
+    settle(&mut app, export_finished);
+    let run = app.state().state.export.runs.last().cloned().unwrap();
     assert!(run.cancelled);
     assert!(run.done < 8, "cancelling did nothing, {} files done", run.done);
 }
@@ -1293,4 +1286,24 @@ fn a_sidecar_edited_elsewhere_is_never_overwritten_behind_your_back() {
     let store = store_of(&app);
     let variant = row(&app, 0).variant;
     assert_eq!(store.catalog.variant(variant).unwrap().rating, 5);
+}
+
+#[test]
+fn a_mask_written_for_a_photo_not_open_lands_in_its_stored_recipe() {
+    let mut app = library_app(2);
+    let target = row(&app, 1).variant;
+    let mask = unlight_recipe::Mask {
+        name: "Subject".into(),
+        ..unlight_recipe::Mask::default()
+    };
+    app.state_mut().state.writes.push(Write::AppendMask {
+        variant: target,
+        mask: Box::new(mask),
+    });
+    let_settle(&mut app);
+    let stored = store_of(&app);
+    stored.flush();
+    let recipe = stored.catalog.variant(target).unwrap().recipe;
+    assert_eq!(recipe.masks.len(), 1);
+    assert_eq!(recipe.masks[0].name, "Subject");
 }

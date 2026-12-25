@@ -5,7 +5,7 @@
 
 use crate::{
     params::wgsl_mat3,
-    pipelines::{COMMON, FINISH, FINISH_COMMON, Engine, compile},
+    pipelines::{COMMON, FINISH, FINISH_COMMON, Engine, Compiler, compile},
 };
 use bytemuck::{Pod, Zeroable};
 use std::sync::Arc;
@@ -59,7 +59,7 @@ impl ProofPipeline {
     pub(crate) fn new(engine: &Engine) -> Self {
         let device = &engine.ctx.device;
         let pipeline = compile(
-            device,
+            &Compiler::of(&engine.ctx),
             "finish proof",
             &[COMMON, FINISH_COMMON, PROOF_SHADER, FINISH],
             &[("{{OUTPUT_FORMAT}}", "rgba8unorm"), ("// {{PROOF}}", "color = proofed(rgb, color, dither);")],

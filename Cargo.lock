@@ -4532,6 +4532,7 @@ dependencies = [
  "chrono",
  "eframe",
  "egui_kittest",
+ "image",
  "jpeg-encoder",
  "raw-window-handle",
  "rfd",
@@ -4541,6 +4542,7 @@ dependencies = [
  "tempfile",
  "unlight-ai",
  "unlight-catalog",
+ "unlight-deliver",
  "unlight-engine",
  "unlight-merge",
  "unlight-output",
@@ -4578,13 +4580,13 @@ name = "unlight-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "chrono",
  "clap",
  "png",
  "serde_json",
  "tiff 0.10.3",
  "unlight-ai",
  "unlight-color",
+ "unlight-deliver",
  "unlight-engine",
  "unlight-merge",
  "unlight-output",
@@ -4600,6 +4602,20 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "unlight-raw",
+]
+
+[[package]]
+name = "unlight-deliver"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "rayon",
+ "tempfile",
+ "thiserror 2.0.21",
+ "unlight-engine",
+ "unlight-output",
+ "unlight-raw",
+ "unlight-recipe",
 ]
 
 [[package]]

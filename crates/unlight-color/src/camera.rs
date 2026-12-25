@@ -492,4 +492,15 @@ mod tests {
         let expected = xyz_to_xy(&WHITE_D65);
         assert!((xy[0] - expected[0]).abs() < 1e-5 && (xy[1] - expected[1]).abs() < 1e-5);
     }
+
+    #[test]
+    fn a_file_without_a_colour_matrix_still_gives_finite_numbers() {
+        let camera = CameraProfile::new(&color_data([[0.0; 3]; 3], [2.0, 1.0, 1.5]));
+        let neutral = camera.as_shot_neutral();
+        let matrix = camera.camera_to_prophoto(&neutral);
+        assert!(matrix.iter().flatten().all(|value| value.is_finite()), "{matrix:?}");
+        let (temperature, tint) = camera.temperature_for_neutral(&neutral);
+        assert!(temperature.is_finite() && tint.is_finite());
+        assert!(camera.neutral_for_temperature(5500.0, 0.0).iter().all(|value| value.is_finite()));
+    }
 }
